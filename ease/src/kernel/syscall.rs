@@ -28,7 +28,12 @@ const READ_BUF_LEN: usize = 128;
 #[cfg_attr(feature = "profile", profile)]
 pub(crate) fn handle_ecall(frame: &mut trap::Frame) -> umode::EcallResult {
     match frame.syscall() {
-        syscall::ALLOC | syscall::CHDIR | syscall::OPEN | syscall::READ | syscall::WRITE => {
+        syscall::ALLOC
+        | syscall::CHDIR
+        | syscall::CLOSE
+        | syscall::OPEN
+        | syscall::READ
+        | syscall::WRITE => {
             kernel::trap::divert_work_to_kernel(
                 frame,
                 frame.mepc + 4,
@@ -77,6 +82,7 @@ pub(crate) fn handle_diverted_user_thread(frame: &mut trap::Frame, syscall: usiz
             match syscall {
                 syscall::ALLOC => alloc(frame),
                 syscall::CHDIR => chdir(frame),
+                syscall::CLOSE => close(frame),
                 syscall::OPEN => open(frame),
                 syscall::READ => read(frame),
                 syscall::WRITE => write(frame),
@@ -241,6 +247,42 @@ fn copy_path_from_user<'a>(
         return Err(ease_abi::Error::InvalidPath);
     };
     Ok(user_path)
+}
+
+/// Close an open file by the given file descriptor
+fn close(frame: &mut trap::Frame) {
+    match try_close(Untrusted::new(frame.a0)) {
+        Ok(_) => {
+            frame.a0 = 0;
+            frame.a1 = 0;
+        }
+        Err(e) => {
+            frame.a0 = e.into();
+            frame.a1 = 0;
+        }
+    }
+}
+
+/// Try to close the file
+fn try_close(fd: Untrusted<usize>) -> Result<(), ease_abi::Error> {
+    // Validate that we have a valid file descriptor
+    let fd = fd::ValidFd::validate(fd)?;
+    // Get the handle to the file descriptor table from the syscall context token
+    let fds = SyscallContext::current()?.fds();
+    // Take the file descriptor table entry for this file descriptor; this will close any fd that is not a File(Arc) with other holders
+    // We allow any valid fd to be closed, including console input, output and debug
+    let fd_entry = fd::close(fds, fd)?;
+    match fd_entry {
+        fd::Entry::ConsoleInput | fd::Entry::DebugConsole | fd::Entry::ConsoleOutput => {} // The standard file descriptor is already closed
+        fd::Entry::File(arc_file_handle) => {
+            // Into_inner will give us the handle if we are last, or None if there are other holders
+            if let Some(file_handle) = Arc::into_inner(arc_file_handle) {
+                // We are the last file handle holder - close the file
+                file_handle.close()?
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Change directory for a process.

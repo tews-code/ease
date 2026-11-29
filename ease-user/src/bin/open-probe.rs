@@ -5,7 +5,7 @@
 //! `OPENDIR` in the root, and `INNER.TXT` inside `OPENDIR`.
 //!
 //! Each line is `OPEN <case>: ok` or `OPEN <case>: <error>`. The probe never
-//! closes anything (there is no CLOSE yet), so every successful open keeps a
+//! closes anything (close-probe covers CLOSE), so every successful open keeps a
 //! slot in the file descriptor table. The last case opens until the table
 //! refuses and reports how many opens succeeded over the whole run: the table
 //! has 8 slots and 3 hold the standard descriptors, so that must be 5.

@@ -3440,6 +3440,112 @@ fn open_syscall_opens_for_read_and_exit_closes_the_files() {
     );
 }
 
+// CLOSE end to end through ease-ulib. The test puts a file in the root and
+// runs close-probe, which prints one line per case with what `close`
+// returned. An open file must close; the same number again, a number never
+// opened and numbers outside the table must each be refused; and opening and
+// closing 16 times must work in a table with 5 free slots, which it only
+// does if a close gives its slot back.
+//
+// The probe then prints CLOSE HOLD and waits for a byte on standard input.
+// While it waits the process is alive with no file open, so the file must
+// open for write, which the file system only allows when nothing else has it
+// open. That is the check that CLOSE closed the file itself and not only the
+// descriptor: after exit it would prove nothing, since exit closes them all.
+//
+// Released by an injected byte, the probe closes standard input, which must
+// succeed, and then finds it gone for both READ and a second CLOSE.
+#[test_case]
+fn close_syscall_closes_the_file_and_frees_the_descriptor() {
+    use crate::fs::{self, Dir};
+    fs::file::touch(Dir::Root, "CLOSEME.TXT").expect("could not create CLOSEME.TXT");
+    #[cfg(feature = "test-io")]
+    crate::io::test_io::clear();
+    let handle = crate::kernel::sched::spawn_process("close-probe")
+        .expect("close probe spawn should succeed");
+    // Wait for the pause before touching the file: having it open for write
+    // any earlier would make the probe's own opens fail with FileIsBusy
+    #[cfg(feature = "test-io")]
+    {
+        let mut holding = false;
+        for _ in 0..200 {
+            if crate::io::test_io::contains("CLOSE HOLD\n") {
+                holding = true;
+                break;
+            }
+            crate::kernel::sched::sleep(10);
+        }
+        assert!(
+            holding,
+            "close probe never printed CLOSE HOLD (see the CLOSE lines on the console)"
+        );
+    }
+    // Without the console capture there is nothing to wait on but time
+    #[cfg(not(feature = "test-io"))]
+    crate::kernel::sched::sleep(100);
+    // Nothing is open at the pause, and the process is still alive
+    let mut closed = false;
+    for _ in 0..50 {
+        assert!(
+            process_alive(handle),
+            "close probe exited before it was sent its byte: it did not wait at CLOSE HOLD, so the file was never checked with the process alive (see the CLOSE lines on the console)"
+        );
+        match fs::file::open(fs::file::Access::Write, Dir::Root, "CLOSEME.TXT") {
+            Ok(file) => {
+                file.close().expect("closing CLOSEME.TXT should succeed");
+                closed = true;
+                break;
+            }
+            Err(fs::Error::OpeningForWriteButAlreadyOpen) => crate::kernel::sched::sleep(10),
+            Err(e) => panic!("could not open CLOSEME.TXT for write: {:?}", e),
+        }
+    }
+    assert!(
+        closed,
+        "CLOSEME.TXT is still open while the probe waits with every descriptor closed: CLOSE freed the descriptor but did not close the file"
+    );
+    crate::drivers::uart::inject_rx(b"c");
+    let mut exited = false;
+    for _ in 0..200 {
+        if !process_alive(handle) {
+            exited = true;
+            break;
+        }
+        crate::kernel::sched::sleep(10);
+    }
+    assert!(
+        exited,
+        "close probe never exited: the injected byte did not end its pause"
+    );
+    #[cfg(feature = "test-io")]
+    {
+        assert!(
+            !crate::io::test_io::contains("USER PANIC"),
+            "close probe panicked (see USER PANIC on the console)"
+        );
+        for line in [
+            "CLOSE file: ok\n",
+            "CLOSE again: ok\n",
+            "CLOSE twice: BadFd\n",
+            "CLOSE unopened: BadFd\n",
+            "CLOSE out-of-range: BadFd\n",
+            "CLOSE huge: BadFd\n",
+            "CLOSE cycles 16: ok\n",
+            "CLOSE hold: ok\n",
+            "CLOSE stdin: ok\n",
+            "CLOSE read-closed-stdin: BadFd\n",
+            "CLOSE stdin-twice: BadFd\n",
+            "CLOSE DONE\n",
+        ] {
+            assert!(
+                crate::io::test_io::contains(line),
+                "close probe did not print {:?} (see the CLOSE lines on the console)",
+                line
+            );
+        }
+    }
+}
+
 // READ with a long timeout still returns as soon as input arrives:
 // user_read_timed_input_probe asks for 30 s, the test injects one byte once
 // the probe has parked, and the probe must exit having read exactly it.

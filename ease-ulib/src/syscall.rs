@@ -10,6 +10,17 @@ use ease_abi::{Error, FileAccess, fds, syscall};
 /// relevant syscalls, e.g. [open]
 pub struct Fd(usize);
 
+impl Fd {
+    /// Create a file descriptor from a raw usize.
+    ///
+    /// # Safety
+    /// Caller must ensure the given file descriptor value is owned by this process and
+    /// no other [Fd] exists with the same value
+    pub unsafe fn from_raw(fd_val: usize) -> Self {
+        Self(fd_val)
+    }
+}
+
 pub const STDIN: Fd = Fd(ease_abi::fds::STDIN);
 pub const STDOUT: Fd = Fd(ease_abi::fds::STDOUT);
 pub const STDERR: Fd = Fd(ease_abi::fds::STDERR);
@@ -17,6 +28,11 @@ pub const STDERR: Fd = Fd(ease_abi::fds::STDERR);
 /// Change working directory
 pub fn chdir(path: &str) -> Result<(), Error> {
     ecall2(syscall::CHDIR, path.as_ptr().addr(), path.len()).map(|_| ())
+}
+
+/// Close a file
+pub fn close(fd: Fd) -> Result<(), Error> {
+    ecall1(syscall::CLOSE, fd.0).map(|_| ())
 }
 
 /// Open a file
@@ -116,6 +132,28 @@ fn ecall0(syscall: usize) -> Result<usize, Error> {
             "ecall",
              clobber_abi("C"),
              out("a0") error,
+             out("a1") value,
+             in("a7") syscall,
+        );
+    }
+    if error == 0 {
+        Ok(value)
+    } else {
+        Err(Error::try_from(error).expect("kernel returned an unknown error code"))
+    }
+}
+
+/// Common syscall asm and error decoded for single argument syscalls.
+///
+/// Returns a Result with an `Ok(value)` on success
+fn ecall1(syscall: usize, arg0: usize) -> Result<usize, Error> {
+    let error: usize;
+    let value: usize;
+    unsafe {
+        asm!(
+            "ecall",
+             clobber_abi("C"),
+             inout("a0") arg0 => error,
              out("a1") value,
              in("a7") syscall,
         );

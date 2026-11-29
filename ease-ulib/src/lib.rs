@@ -13,7 +13,8 @@ mod syscall;
 
 #[cfg(target_arch = "riscv32")]
 pub use syscall::{
-    _start, Fd, STDERR, STDIN, STDOUT, Writer, chdir, exit, open, put_char, read, write, write_all,
+    _start, Fd, STDERR, STDIN, STDOUT, Writer, chdir, close, exit, open, put_char, read, write,
+    write_all,
 };
 
 // Host test builds link std, which brings its own panic handler

@@ -125,6 +125,14 @@ pub(super) const PROGRAMS: &[Program] = &[
             "open-probe.bin"
         ))),
     },
+    Program {
+        name: "close-probe",
+        image: Image::Blob(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ease-user/target/riscv32imac-unknown-none-elf/debug/",
+            "close-probe.bin"
+        ))),
+    },
 ];
 
 /// Echos character read from std in until `x` at which point it quits
