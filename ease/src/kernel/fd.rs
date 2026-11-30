@@ -141,7 +141,6 @@ pub(super) fn kind(fds: Handle, fd: ValidFd) -> Option<Kind> {
 ///
 /// # Panics
 /// Panics if the handle is stale.
-#[expect(dead_code)]
 pub(super) fn entry(fds: Handle, fd: ValidFd) -> Option<Entry> {
     FILE_DESCRIPTORS
         .lock()

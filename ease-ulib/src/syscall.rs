@@ -57,8 +57,11 @@ pub fn put_char(ch: u8) -> Result<(), Error> {
 /// Takes a timeout parameter in milliseconds. If this is set to `0`,
 /// the function returns immediately. If it is set to `u32::MAX` there
 /// is no timeout and the thread blocks until it has read at least one byte.
+/// If the file descriptor is for a file the timeout is ignored.
 ///
-/// Returns the number of bytes received.
+/// Returns the number of bytes received. For an end of file, zero bytes are returned.
+///
+/// The read buffer is capped at 128 bytes.
 pub fn read(fd: &Fd, buf: &mut [u8], timeout: u32) -> Result<usize, Error> {
     ecall4(
         syscall::READ,
@@ -165,7 +168,7 @@ fn ecall1(syscall: usize, arg0: usize) -> Result<usize, Error> {
     }
 }
 
-/// Common syscall asm and error decoded for one argument syscalls.
+/// Common syscall asm and error decoded for one argument syscalls with two arguments returned.
 /// Returns an error code in a0, or if a0 is zero returns `val1` in a1 and `val2` in `a2`
 fn ecall1_ret2(syscall: usize, arg: usize) -> Result<(usize, usize), Error> {
     let error: usize;

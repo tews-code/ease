@@ -244,6 +244,11 @@ pub(crate) fn open(access: Access, dir: Dir, filename: &str) -> Result<FileHandl
     })
 }
 
+/// Read from a file starting at the position held in the file handle
+///
+/// Returns the number of bytes read or an [Error]
+///
+/// Takes a lock on (1) the VOLUME for the entire call and (2) OPEN_FILE_TABLE within that call
 pub(crate) fn read_at(file_handle: &FileHandle, buf: &mut [u8]) -> Result<usize, Error> {
     with_volume(|vol| {
         let snapshot = OPEN_FILE_TABLE.lock().snapshot(file_handle);
@@ -255,7 +260,7 @@ pub(crate) fn read_at(file_handle: &FileHandle, buf: &mut [u8]) -> Result<usize,
             return Ok(0);
         }
 
-        // Take lock on volume and perform the read
+        // Perform the read
         let (snapshot, num_bytes) = vol.read_at(snapshot, buf)?;
 
         if snapshot.position > snapshot.size {
@@ -276,7 +281,7 @@ pub(crate) fn write_at(file_handle: &FileHandle, buf: &[u8]) -> Result<usize, Er
             .ok_or(Error::OpenForWriteButReadAccess)?;
         // Without holding the open file table lock, pass the small Copy structs to volume
         let (num_bytes, snapshot) = vol.write_at(snapshot, buf)?;
-        // Take the open file table lock again, now that vol lock is dropped
+        // Take the open file table lock again.
         // Drop on the file handle will take these details from the open file
         // table and save the file metadata
         OPEN_FILE_TABLE.lock().set_snapshot(file_handle, snapshot);

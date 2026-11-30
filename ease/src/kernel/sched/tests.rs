@@ -3546,6 +3546,82 @@ fn close_syscall_closes_the_file_and_frees_the_descriptor() {
     }
 }
 
+/// The byte at `offset` in a file written by [write_probe_file]. Must match
+/// `pattern` in ease-user's read-probe.rs.
+fn probe_file_byte(offset: usize) -> u8 {
+    ((offset * 7 + 3) % 251) as u8
+}
+
+/// Create (or replace) a file in the root holding `len` bytes of
+/// [probe_file_byte], for a user probe to read back and check.
+fn write_probe_file(name: &str, len: usize) {
+    use crate::fs::{self, Dir};
+    fs::file::touch(Dir::Root, name).expect("could not create the probe file");
+    fs::file::truncate(Dir::Root, name).expect("could not empty the probe file");
+    let file = fs::file::open(fs::file::Access::Write, Dir::Root, name)
+        .expect("could not open the probe file for write");
+    let mut chunk = [0u8; 100];
+    let mut offset = 0;
+    while offset < len {
+        let count = chunk.len().min(len - offset);
+        for (i, byte) in chunk[..count].iter_mut().enumerate() {
+            *byte = probe_file_byte(offset + i);
+        }
+        let written =
+            fs::file::write_at(&file, &chunk[..count]).expect("could not write the probe file");
+        assert_eq!(written, count, "short write while preparing the probe file");
+        offset += count;
+    }
+    file.close().expect("closing the probe file should succeed");
+}
+
+// READ on a file, end to end through ease-ulib. The test writes a 700-byte
+// file whose byte at offset i is probe_file_byte(i), then runs read-probe,
+// which checks every byte it is handed against the same pattern at the
+// offset it has reached. 700 bytes is more than one sector and more than
+// five of the kernel's 128-byte READ buffers, so the probe has to loop.
+//
+// A 10-byte buffer must get the first 10 bytes; a second open of the file
+// must start at offset 0 again; a 200-byte buffer looped to the end must get
+// the other 690 with none wrong; READ at the end must return 0 each time it
+// is asked; and READ on the descriptor after its close must be refused.
+#[test_case]
+fn read_syscall_reads_a_file_to_its_end_in_order() {
+    write_probe_file("READFILE.TXT", 700);
+    #[cfg(feature = "test-io")]
+    crate::io::test_io::clear();
+    assert!(run_to_exit("read-probe"), "read probe never exited");
+    #[cfg(feature = "test-io")]
+    {
+        assert!(
+            !crate::io::test_io::contains("USER PANIC"),
+            "read probe panicked (see USER PANIC on the console)"
+        );
+        for line in [
+            "READ small: 10 bytes, 0 wrong\n",
+            "READ second: 10 bytes, 0 wrong\n",
+            "READ rest: reached offset 700, 0 wrong\n",
+            "READ rest looped: true\n",
+            "READ end: 0 bytes\nREAD end: 0 bytes\n",
+            "READ closed: BadFd\n",
+            "READ DONE\n",
+        ] {
+            assert!(
+                crate::io::test_io::contains(line),
+                "read probe did not print {:?} (see the READ lines on the console)",
+                line
+            );
+        }
+        for line in ["READ second close:", "READ close:", "READ open:"] {
+            assert!(
+                !crate::io::test_io::contains(line),
+                "read probe printed {:?}: an open or close around the reads failed (see the READ lines on the console)",
+                line
+            );
+        }
+    }
+}
+
 // READ with a long timeout still returns as soon as input arrives:
 // user_read_timed_input_probe asks for 30 s, the test injects one byte once
 // the probe has parked, and the probe must exit having read exactly it.

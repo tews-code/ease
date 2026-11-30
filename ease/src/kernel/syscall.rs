@@ -386,14 +386,15 @@ fn try_read(
     user_buf_size: Untrusted<usize>,
     timeout_ms: Untrusted<usize>,
 ) -> Result<usize, ease_abi::Error> {
-    // Validate
+    // Validate the file descriptor
     let fd = fd::ValidFd::validate(fd)?;
-    // Validate the file descriptor kind
+    // Get the syscall context token
     let context = SyscallContext::current()?;
-    if !matches!(fd::kind(context.fds(), fd), Some(fd::Kind::ConsoleInput)) {
-        // Wrong file descriptor, return
+    let fds = context.fds();
+    // Validate the fd entry
+    let Some(fd_entry) = fd::entry(fds, fd) else {
         return Err(ease_abi::Error::BadFd);
-    }
+    };
     // Build the user buffer and validate it
     let user_buf = usermem::UserBuf::new(
         user_buf_addr.raw(),
@@ -405,31 +406,40 @@ fn try_read(
         .ok_or(ease_abi::Error::BadBuffer)?;
     // Kernel buffer to receive the bytes
     let mut buf = [0u8; READ_BUF_LEN];
-    // Check the requested timeout. If it is u32::MAX the caller
-    // doesn't want a timeout.
-    // We trust the Unsafe timeout as it is by definition is valid across the entire u32 range.
-    let timeout = timeout_ms.raw() as u32;
-    let bytes_read = if timeout == u32::MAX {
-        // Read the bytes via console input; we sleep until at least a byte is available
-        match console_input::wait_and_read_interruptible(
-            &mut buf[..validated_user_buf.len().min(READ_BUF_LEN)],
-        ) {
-            Ok(bytes_read) => bytes_read,
-            Err(kernel::sync::Interrupted) => {
-                sched::exit_current_user_thread(thread::ExitReason::Fault)
+    let bytes_read = match fd_entry {
+        fd::Entry::ConsoleInput => {
+            // Check the requested timeout. If it is u32::MAX the caller
+            // doesn't want a timeout.
+            // We trust the Unsafe timeout as it is by definition is valid across the entire u32 range.
+            let timeout = timeout_ms.raw() as u32;
+            if timeout == u32::MAX {
+                // Read the bytes via console input; we sleep until at least a byte is available
+                match console_input::wait_and_read_interruptible(
+                    &mut buf[..validated_user_buf.len().min(READ_BUF_LEN)],
+                ) {
+                    Ok(bytes_read) => bytes_read,
+                    Err(kernel::sync::Interrupted) => {
+                        sched::exit_current_user_thread(thread::ExitReason::Fault)
+                    }
+                }
+            } else {
+                // Read the bytes via console input; we sleep until at least a byte is available or timeout is reached
+                match console_input::wait_and_read_interruptible_until(
+                    &mut buf[..validated_user_buf.len().min(READ_BUF_LEN)],
+                    timeout,
+                ) {
+                    Ok(bytes_read) => bytes_read,
+                    Err(kernel::sync::Interrupted) => {
+                        sched::exit_current_user_thread(thread::ExitReason::Fault)
+                    }
+                }
             }
         }
-    } else {
-        // Read the bytes via console input; we sleep until at least a byte is available or timeout is reached
-        match console_input::wait_and_read_interruptible_until(
+        fd::Entry::File(arc_file_handle) => fs::file::read_at(
+            &arc_file_handle,
             &mut buf[..validated_user_buf.len().min(READ_BUF_LEN)],
-            timeout,
-        ) {
-            Ok(bytes_read) => bytes_read,
-            Err(kernel::sync::Interrupted) => {
-                sched::exit_current_user_thread(thread::ExitReason::Fault)
-            }
-        }
+        )?,
+        fd::Entry::ConsoleOutput | fd::Entry::DebugConsole => return Err(ease_abi::Error::BadFd),
     };
     // Safely copy from the kernel buffer into the user buffer
     let bytes_copied = validated_user_buf.copy_to_user(&buf[..bytes_read]);
