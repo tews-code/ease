@@ -349,11 +349,60 @@ Tick with [x] when done, or delete the line.
     Wanted: the spawner can block until the thread's closure has
     returned (and everything it captured has been dropped).
 
-[ ] User threads: spawn, build and join. Noted 2026-11-20.
-    A user program can start a thread, configure it first (the user
-    counterpart of the kernel's sched::Builder), and wait for it to
-    finish. Needs syscalls and their ease-ulib wrappers. The kernel
-    side of join is the item above.
+[ ] User threads: spawn, join and a builder. Noted 2026-11-20,
+    expanded 2026-11-30.
+    A user program can start a thread, wait for it to finish, and
+    configure it before it starts (the user counterpart of the
+    kernel's sched::Builder). Needs syscalls and their ease-ulib
+    wrappers.
+    Wanted for: batch testing, as soon as the shell can run command
+    lines from a file (the batch files item). A test program that
+    needs two threads can then be started from a script. Today the
+    kernel test has to start the second thread itself, at the
+    program's entry point, and the threads pick roles by order of
+    arrival (race-probe, and the two-thread teardown test).
+    Today:
+      - Kernel: sched::spawn_user(process, entry) adds a thread to a
+        live process, with fixed priority, QoS and 4 KB stacks. Only
+        tests call it. A process holds at most MAX_THREADS_PER_PROC
+        (6) threads.
+      - A thread ends by returning from its entry function or by
+        EXIT; the process is torn down when its last thread ends. A
+        fault in any thread kills the whole process.
+      - Nothing can wait for a thread, in the kernel or in user space.
+    Things the design must settle:
+      - What a thread starts with. A function and one argument needs
+        no heap. A closure, as std::thread::spawn takes, has to be
+        boxed on the user heap by ease-ulib and handed to a small
+        start function as that one argument.
+      - What SPAWN returns and JOIN takes. The kernel's thread handle
+        carries a generation, so a number built from it can tell "this
+        thread has ended" from "this slot now holds another thread".
+        That may be enough to join a thread that has already gone
+        without keeping its slot until someone asks.
+      - Join: only threads of the caller's own process. Joining
+        yourself, joining twice, and two threads joining the same
+        one. The wait must be interruptible, for a process that is
+        killed while a thread waits.
+      - A result from the thread. The threads share memory, so
+        ease-ulib can pass it through the heap without the kernel
+        knowing, as std's JoinHandle<T> does. A fault kills the
+        process, so join never has to report a thread that panicked.
+      - Which builder settings a user program may choose: stack size,
+        priority, QoS, affinity, and the limits on each (a program
+        should not be able to raise itself above the shell).
+    Steps:
+    [ ] 1. SPAWN: a function and one argument, default settings. The
+           ease-ulib wrapper, and a probe whose main starts a second
+           thread and sees it run.
+    [ ] 2. JOIN, on top of the kernel join item above. Probe: join a
+           running thread, one that has already ended, and the bad
+           cases.
+    [ ] 3. Builder: the settings chosen above, checked by the kernel.
+    [ ] 4. ease-ulib: spawn takes a closure and returns a handle whose
+           join gives back the closure's result. Needs the user heap.
+    [ ] 5. race-probe starts its own second thread and joins it; the
+           kernel test no longer calls spawn_user.
 
 [ ] SEEK syscall: move the position of an open file. Noted 2026-11-20.
     Wanted for Doom, which reads its WAD by jumping to offsets, and
@@ -447,3 +496,66 @@ Tick with [x] when done, or delete the line.
       - Open: a startup file the shell runs at boot if present, as
         another way to start a script (and something the appliance
         may want anyway).
+
+[ ] Console write benchmark gate fails by link order, not by console
+    code. Noted 2026-11-29 when Console::write_str("hello\n") failed
+    its gate (min 81917 against a limit of 72000) with no change to
+    the console.
+    Measured:
+      - The same source built in two directories gives two binaries
+        with the same functions at different addresses: 53k-84k in
+        one, 21k-33k in the other. Each binary keeps its speed
+        wherever it is run from.
+      - font::render_glyph alone is 3x slower in the slow binary
+        (9083 against 3042, 100 runs); FrameBuffer::set_pixels and the
+        allocator benchmarks are the same in both.
+      - In the slow binary render_glyph lies across a 4 KB page
+        boundary (0x2000bf20 to 0x2000c082); in the fast one it is
+        inside one page.
+    Likely cause, not yet proven: QEMU only links translated blocks
+    directly when a jump stays inside one page, so a hot loop across a
+    boundary pays a lookup on every jump. A QEMU effect only; nothing
+    like it on the RP2350.
+    Not explained: the slow binary itself reads 53k, 66k, 71k or 84k
+    from one boot to the next, so it passes or fails by chance.
+    Steps:
+    [ ] 1. Prove the cause: move render_glyph across a page boundary
+           and back (padding ahead of it in the linker script) and see
+           the benchmark follow.
+    [ ] 2. Find what moves the slow binary between 53k and 84k.
+    [ ] 3. Make the gate independent of placement. Options: keep
+           render_glyph inside one page from the linker script; or
+           gate on a count that placement cannot change, as the fs
+           benchmarks gate on block I/O.
+
+[ ] READ on a file copies straight to the user buffer, with no kernel
+    buffer in between. Noted 2026-11-30. Do not start before measuring.
+    Today: try_read reads into a 128-byte buffer on the kernel stack
+    (READ_BUF_LEN) and copies that to the user, so one READ returns at
+    most 128 bytes and the caller loops. Correct, but a 50 KB document
+    is about 400 calls, each with a trap, the move to the kernel stack
+    and the volume lock. The disk is not the cost: Volume::read_at
+    reads through the block cache, so calls that land in one sector
+    reuse it.
+    Why not a bigger buffer: it would come out of the kernel stack on
+    every READ, console reads included. And Volume::read_at stops at
+    the end of the current sector, so one call could not return more
+    than 512 bytes however large the buffer.
+    Wanted: for a file, copy from the block cache's sector to the user
+    buffer, a sector at a time, until the user buffer is full or the
+    file ends. No kernel buffer; one READ returns what was asked for.
+    Things the design must settle:
+      - The copy to the user then happens while the volume lock is
+        held. Today it happens after the lock is released.
+      - A copy that faults part way: what READ returns, and where the
+        file position is left.
+      - How the file system reaches the user buffer. fs is part of
+        the host lib and must not depend on usermem; a closure or a
+        small trait that takes each piece would keep it that way.
+      - The console arm keeps its kernel buffer.
+    Steps:
+    [ ] 1. Measure first, once cat exists: time a document-sized file
+           (50 KB) and count the READ calls. Stop here if it is fast
+           enough.
+    [ ] 2. Design, then the change, then a test that one READ of a
+           large buffer returns more than one sector, in order.
