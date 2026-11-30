@@ -3547,7 +3547,7 @@ fn close_syscall_closes_the_file_and_frees_the_descriptor() {
 }
 
 /// The byte at `offset` in a file written by [write_probe_file]. Must match
-/// `pattern` in ease-user's read-probe.rs.
+/// `pattern` in ease-user's read-probe.rs and race-probe.rs.
 fn probe_file_byte(offset: usize) -> u8 {
     ((offset * 7 + 3) % 251) as u8
 }
@@ -3620,6 +3620,142 @@ fn read_syscall_reads_a_file_to_its_end_in_order() {
             );
         }
     }
+}
+
+// What CLOSE and READ rely on when they meet on one file: the descriptor
+// table and a READ in progress each hold an Arc to the file's handle, and
+// the file closes when the last of them goes, whichever that is. This plays
+// both sides by hand, in the order of a close that lands during a read.
+// CLOSE takes its Arc out of the table and asks for the handle; it must be
+// told no while the read still holds its clone. The file must then still be
+// open (opening it for write is refused) and still readable through the
+// clone. When the read drops its clone the file must close (opening it for
+// write succeeds).
+#[test_case]
+fn file_closes_when_the_last_arc_holder_drops_not_before() {
+    use crate::fs::{self, Dir};
+    use crate::kernel::sync::Arc;
+    write_probe_file("ARCFILE.TXT", 64);
+    let in_table = Arc::new(
+        fs::file::open(fs::file::Access::Read, Dir::Root, "ARCFILE.TXT")
+            .expect("could not open ARCFILE.TXT for read"),
+    );
+    let held_by_read = in_table.clone();
+    assert!(
+        Arc::into_inner(in_table).is_none(),
+        "CLOSE was handed the file handle while a READ still held a clone of the Arc"
+    );
+    assert!(
+        matches!(
+            fs::file::open(fs::file::Access::Write, Dir::Root, "ARCFILE.TXT"),
+            Err(fs::Error::OpeningForWriteButAlreadyOpen)
+        ),
+        "the file was closed under a READ that still holds it: it opened for write, or failed some other way"
+    );
+    let mut buf = [0u8; 16];
+    let count = fs::file::read_at(&held_by_read, &mut buf)
+        .expect("READ through the remaining clone should still work");
+    assert_eq!(count, buf.len(), "short read through the remaining clone");
+    for (i, byte) in buf.iter().enumerate() {
+        assert_eq!(
+            *byte,
+            probe_file_byte(i),
+            "wrong byte at offset {} through the remaining clone",
+            i
+        );
+    }
+    drop(held_by_read);
+    fs::file::open(fs::file::Access::Write, Dir::Root, "ARCFILE.TXT")
+        .expect("the file is still open after its last Arc holder dropped")
+        .close()
+        .expect("closing ARCFILE.TXT should succeed");
+}
+
+// CLOSE from one thread while another thread of the same process is in READ
+// on that descriptor, through the real syscalls. race-probe needs two
+// threads and a user program cannot start one yet, so the test starts the
+// second itself at the program's entry point, as the two-thread teardown
+// test does; the probe's threads take their roles by order of arrival.
+//
+// For 200 rounds the reader opens the file and reads it in a loop while the
+// closer closes the descriptor under it, at a point that moves from round to
+// round. Whether a given close lands inside a READ is up to the scheduler,
+// so this is a stress test: it cannot fail a correct kernel, and a kernel
+// that frees the file under the reader or closes it twice panics or hands
+// back wrong bytes on some run, not necessarily every run. The exact
+// interleaving is covered by file_closes_when_the_last_arc_holder_drops_not_before.
+//
+// Every READ must return the right bytes or be refused as a bad descriptor,
+// every close must succeed, and once the process is gone the file must open
+// for write: a handle leaked by either path would keep it open for good.
+#[test_case]
+fn close_syscall_during_read_on_another_thread_is_safe() {
+    use crate::fs::{self, Dir};
+    unsafe extern "C" {
+        static __user_text_start: u8;
+    }
+    write_probe_file("RACEFILE.TXT", 700);
+    #[cfg(feature = "test-io")]
+    crate::io::test_io::clear();
+    let handle =
+        crate::kernel::sched::spawn_process("race-probe").expect("race probe spawn should succeed");
+    // The first thread waits for the second before it starts the rounds
+    let start = UserEntry::from_addr(&raw const __user_text_start as usize);
+    crate::kernel::sched::spawn_user(handle, start)
+        .expect("second thread should join the race probe at _start");
+    let mut exited = false;
+    for _ in 0..3000 {
+        if !process_alive(handle) {
+            exited = true;
+            break;
+        }
+        crate::kernel::sched::sleep(10);
+    }
+    assert!(
+        exited,
+        "race probe never exited: a thread is stuck (see the RACE lines on the console)"
+    );
+    #[cfg(feature = "test-io")]
+    {
+        assert!(
+            !crate::io::test_io::contains("USER PANIC"),
+            "race probe panicked (see USER PANIC on the console)"
+        );
+        assert!(
+            !crate::io::test_io::contains("RACE ABORT"),
+            "race probe gave up part way (see RACE ABORT on the console)"
+        );
+        for line in [
+            "RACE rounds: 200\n",
+            "RACE wrong bytes: 0\n",
+            "RACE unexpected errors: 0\n",
+            "RACE close failures: 0\n",
+            "RACE DONE\n",
+        ] {
+            assert!(
+                crate::io::test_io::contains(line),
+                "race probe did not print {:?} (see the RACE lines on the console)",
+                line
+            );
+        }
+    }
+    // Teardown can finish a little after the process leaves the table
+    let mut closed = false;
+    for _ in 0..50 {
+        match fs::file::open(fs::file::Access::Write, Dir::Root, "RACEFILE.TXT") {
+            Ok(file) => {
+                file.close().expect("closing RACEFILE.TXT should succeed");
+                closed = true;
+                break;
+            }
+            Err(fs::Error::OpeningForWriteButAlreadyOpen) => crate::kernel::sched::sleep(10),
+            Err(e) => panic!("could not open RACEFILE.TXT for write: {:?}", e),
+        }
+    }
+    assert!(
+        closed,
+        "RACEFILE.TXT is still open after the race probe exited: a file handle was leaked by READ or CLOSE"
+    );
 }
 
 // READ with a long timeout still returns as soon as input arrives:
