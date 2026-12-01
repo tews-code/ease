@@ -1,29 +1,40 @@
 //! System calls
 
-use core::arch::asm;
 use core::num::NonZeroUsize;
+use core::{arch::asm, mem::ManuallyDrop};
 use ease_abi::{Error, FileAccess, fds, syscall};
 
 /// File descriptor newtype
 ///
-/// Note this is not Copy. It is created by the
-/// relevant syscalls, e.g. [open]
+/// Note this is not Copy. It is created by the relevant syscalls, e.g. [open]
+/// [Fd] has a custom `Drop` that makes the CLOSE syscall on the file descriptor.
 pub struct Fd(usize);
 
 impl Fd {
-    /// Create a file descriptor from a raw usize.
+    /// Create a file descriptor from a raw usize
+    ///
+    /// Dropping will make a CLOSE syscall.
     ///
     /// # Safety
     /// Caller must ensure the given file descriptor value is owned by this process and
-    /// no other [Fd] exists with the same value
+    /// no other [Fd] exists with the same value.
     pub unsafe fn from_raw(fd_val: usize) -> Self {
         Self(fd_val)
     }
 }
 
-pub const STDIN: Fd = Fd(ease_abi::fds::STDIN);
-pub const STDOUT: Fd = Fd(ease_abi::fds::STDOUT);
-pub const STDERR: Fd = Fd(ease_abi::fds::STDERR);
+impl Drop for Fd {
+    fn drop(&mut self) {
+        let _ = ecall1(syscall::CLOSE, self.0);
+    }
+}
+
+/// The standard IN file descriptor. Wrapped in ManuallyDrop as we do not want to inadvertently drop a standard fd.
+pub const STDIN: ManuallyDrop<Fd> = ManuallyDrop::new(Fd(ease_abi::fds::STDIN));
+/// The standard OUT file descriptor. Wrapped in ManuallyDrop as we do not want to inadvertently drop a standard fd.
+pub const STDOUT: ManuallyDrop<Fd> = ManuallyDrop::new(Fd(ease_abi::fds::STDOUT));
+/// The standard ERROR file descriptor. Wrapped in ManuallyDrop as we do not want to inadvertently drop a standard fd.
+pub const STDERR: ManuallyDrop<Fd> = ManuallyDrop::new(Fd(ease_abi::fds::STDERR));
 
 /// Change working directory
 pub fn chdir(path: &str) -> Result<(), Error> {
@@ -32,6 +43,8 @@ pub fn chdir(path: &str) -> Result<(), Error> {
 
 /// Close a file
 pub fn close(fd: Fd) -> Result<(), Error> {
+    // We don't want to call Fd::drop here as the ecall will close the file
+    let fd = ManuallyDrop::<Fd>::new(fd);
     ecall1(syscall::CLOSE, fd.0).map(|_| ())
 }
 

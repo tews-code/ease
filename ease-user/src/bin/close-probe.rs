@@ -19,12 +19,15 @@
 //!
 //! `ease_ulib::Fd` is not `Copy` and `close` takes it by value, so safe code
 //! cannot name a descriptor it has closed. The refused cases forge one with
-//! `Fd::from_raw`, which is what that function is for.
+//! `Fd::from_raw`, which is what that function is for. Every forged `Fd` here
+//! is handed straight to `close`, which consumes it, so none is left to close
+//! itself when dropped.
 
 #![no_std]
 #![no_main]
 
 use core::fmt::Debug;
+use core::mem::ManuallyDrop;
 use ease_ulib::{Fd, FileAccess, STDIN, close, open, println, read};
 
 const FILE: &str = "CLOSEME.TXT";
@@ -103,10 +106,12 @@ pub extern "C" fn main() {
     let mut byte = [0u8; 1];
     report("hold", read(&STDIN, &mut byte, HOLD_TIMEOUT_MS));
 
-    // A standard descriptor closes like any other, and is then dead
-    report("stdin", close(STDIN));
+    // A standard descriptor closes like any other, and is then dead. ulib
+    // hands them out wrapped so that they are never closed by being dropped;
+    // closing one on purpose means taking it out of the wrapper first.
+    report("stdin", close(ManuallyDrop::into_inner(STDIN)));
     report("read-closed-stdin", read(&STDIN, &mut byte, 0));
-    report("stdin-twice", close(STDIN));
+    report("stdin-twice", close(ManuallyDrop::into_inner(STDIN)));
 
     println!("CLOSE DONE");
 }

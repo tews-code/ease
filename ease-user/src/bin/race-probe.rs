@@ -30,6 +30,7 @@
 #![no_main]
 
 use core::hint::spin_loop;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use ease_ulib::{Fd, FileAccess, STDIN, close, open, println, read};
 
@@ -128,8 +129,10 @@ fn reader() {
     // What the kernel says for a descriptor that is not open, to compare
     // against without naming ulib's error type
     let mut buf = [0u8; 16];
-    // SAFETY: deliberately not upheld; the number is not an open descriptor
-    let Err(bad_fd) = read(&unsafe { Fd::from_raw(UNUSED_FD) }, &mut buf, NO_TIMEOUT) else {
+    // SAFETY: deliberately not upheld; the number is not an open descriptor.
+    // Wrapped so that the forged `Fd` does not try to close it when dropped.
+    let unused = ManuallyDrop::new(unsafe { Fd::from_raw(UNUSED_FD) });
+    let Err(bad_fd) = read(&unused, &mut buf, NO_TIMEOUT) else {
         ABORT.store(true, Ordering::Release);
         println!("RACE ABORT: READ on an unopened descriptor succeeded");
         return;
@@ -140,8 +143,10 @@ fn reader() {
     let mut unexpected_errors = 0;
     let mut rounds = 0;
     for round in 0..ROUNDS {
+        // Wrapped: the closer closes this descriptor, so the reader's `Fd`
+        // must not close the number a second time when it is dropped
         let file = match open(FILE, FileAccess::READ) {
-            Ok(file) => file,
+            Ok(file) => ManuallyDrop::new(file),
             Err(e) => {
                 ABORT.store(true, Ordering::Release);
                 println!("RACE ABORT: open failed in round {}: {:?}", round, e);

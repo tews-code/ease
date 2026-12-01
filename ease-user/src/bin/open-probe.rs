@@ -5,7 +5,8 @@
 //! `OPENDIR` in the root, and `INNER.TXT` inside `OPENDIR`.
 //!
 //! Each line is `OPEN <case>: ok` or `OPEN <case>: <error>`. The probe never
-//! closes anything (close-probe covers CLOSE), so every successful open keeps a
+//! closes anything (close-probe covers CLOSE): it forgets each `Fd` it is
+//! given, so that none closes itself, and every successful open keeps a
 //! slot in the file descriptor table. The last case opens until the table
 //! refuses and reports how many opens succeeded over the whole run: the table
 //! has 8 slots and 3 hold the standard descriptors, so that must be 5.
@@ -28,13 +29,21 @@ const _: () = assert!(TOO_LONG.len() == 129);
 /// More opens than the file descriptor table can ever hold
 const FILL_ATTEMPTS: usize = 16;
 
+/// Keep a descriptor open for the rest of the program. An `Fd` closes its
+/// descriptor when it is dropped; forgetting it skips that, which leaves the
+/// slot taken until the process exits.
+fn keep_open(fd: Fd) {
+    core::mem::forget(fd);
+}
+
 /// Print the outcome of one case and return whether it opened a file.
 ///
 /// Generic over the error so that the probe needs nothing from ulib but its
 /// Debug text.
 fn report<E: Debug>(case: &str, result: Result<Fd, E>) -> bool {
     match result {
-        Ok(_) => {
+        Ok(fd) => {
+            keep_open(fd);
             println!("OPEN {}: ok", case);
             true
         }
@@ -67,7 +76,10 @@ pub extern "C" fn main() {
     // Fill what is left of the table
     for _ in 0..FILL_ATTEMPTS {
         match open("OPENME.TXT", FileAccess::READ) {
-            Ok(_) => opened += 1,
+            Ok(fd) => {
+                keep_open(fd);
+                opened += 1;
+            }
             Err(e) => {
                 println!("OPEN full after {}: {:?}", opened, e);
                 break;

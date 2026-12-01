@@ -23,6 +23,7 @@
 #![no_std]
 #![no_main]
 
+use core::mem::ManuallyDrop;
 use ease_ulib::{Fd, FileAccess, close, open, println, read};
 
 const FILE: &str = "READFILE.TXT";
@@ -138,8 +139,9 @@ pub extern "C" fn main() {
         println!("READ close: {:?}", e);
     }
     // SAFETY: deliberately not upheld. The number was closed on the line
-    // above, and the case is that the kernel refuses it.
-    let closed = unsafe { Fd::from_raw(FIRST_FILE_FD) };
+    // above, and the case is that the kernel refuses it. Wrapped so that the
+    // forged `Fd` does not close the number again when it is dropped.
+    let closed = ManuallyDrop::new(unsafe { Fd::from_raw(FIRST_FILE_FD) });
     match read(&closed, &mut big, NO_TIMEOUT) {
         Ok(n) => println!("READ closed: {} bytes", n),
         Err(e) => println!("READ closed: {:?}", e),
