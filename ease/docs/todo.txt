@@ -528,6 +528,37 @@ Tick with [x] when done, or delete the line.
            gate on a count that placement cannot change, as the fs
            benchmarks gate on block I/O.
 
+[ ] Block write benchmark gate failed once with no change to the
+    driver. Noted 2026-11-30. Committed past as correct but slow; to
+    be explored, then fixed or accepted with a reason.
+    What happened: in a full ci.sh run, write_block(sector 1) read
+    min 1317545, avg 3704701 against a baseline of 420000 (+213%).
+    The change under test added tests and a user program only.
+    Measured afterwards, same binary:
+      - Four runs of ci.sh --test=bench: min 199126, 192459, 177417
+        and 162334. The four earlier full runs that day: 182125 to
+        216504. The full ci.sh run straight after passed.
+      - The host's load average was 3.9 when the reruns began, against
+        about 0.5 earlier in the day. What was running was not caught.
+    What is known about the shape: the gate is on the minimum over the
+    benchmark's runs, so every write in that run was slow, not one of
+    them. The writes go through virtio to disk.img on the host's
+    disk, which was 93% full.
+    Not explored:
+      - What the host was doing, and whether it was disk or CPU.
+      - How QEMU writes disk.img (its cache mode), and so whether a
+        guest write waits for the host's disk.
+      - Whether it has happened before and gone unnoticed as a rerun.
+    Steps:
+    [ ] 1. Reproduce: run the benchmark with the host's disk busy,
+           and again with its fast cores busy, and see which one
+           moves the number.
+    [ ] 2. If it is the disk: keep disk.img off the host's disk for
+           benchmark runs (a RAM-backed directory), or change QEMU's
+           cache mode. If it is the CPU: see step 3 of the console
+           gate item above, a gate that host load cannot move.
+    [ ] 3. Or accept it, and write down here why.
+
 [ ] READ on a file copies straight to the user buffer, with no kernel
     buffer in between. Noted 2026-11-30. Do not start before measuring.
     Today: try_read reads into a 128-byte buffer on the kernel stack
