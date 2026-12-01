@@ -3758,6 +3758,147 @@ fn close_syscall_during_read_on_another_thread_is_safe() {
     );
 }
 
+// The shell's cat command, typed into the real user shell. This is the first
+// test to run the shell itself: it is started here, fed command lines through
+// the UART as a person typing would, and judged by what it prints.
+//
+// - A text file is printed whole. The file is built so that a two-byte
+//   character lies across the end of cat's first 128-byte READ; cat must
+//   hold the first byte back and print the character once the second arrives.
+// - A file with a byte that can never be text, and a file that ends half way
+//   through a character, are each refused with a message. For the file that
+//   is cut short, the text before the cut must have been printed. (For a bad
+//   byte, cat prints nothing from the READ that holds it; the test does not
+//   pin that either way.)
+// - A missing file is reported, and cat carries on to the next name.
+// - cat never closes a file itself: a ulib Fd closes when it is dropped. Each
+//   kind of file is therefore printed 8 times, more than the 5 descriptors a
+//   process has free, so one that is left open on any way out of cat's loop
+//   makes a later open fail.
+//
+// The shell has no exit command, so the test ends it with its panic command;
+// the USER PANIC line on the console at the end is expected.
+#[cfg(feature = "test-io")]
+#[test_case]
+fn shell_cat_prints_text_refuses_non_text_and_closes_its_files() {
+    use crate::fs::{self, Dir};
+    use crate::io::test_io;
+
+    fn write_file(name: &str, data: &[u8]) {
+        fs::file::touch(Dir::Root, name).expect("could not create a cat test file");
+        fs::file::truncate(Dir::Root, name).expect("could not empty a cat test file");
+        let file = fs::file::open(fs::file::Access::Write, Dir::Root, name)
+            .expect("could not open a cat test file for write");
+        for chunk in data.chunks(100) {
+            let written =
+                fs::file::write_at(&file, chunk).expect("could not write a cat test file");
+            assert_eq!(
+                written,
+                chunk.len(),
+                "short write while preparing a cat test file"
+            );
+        }
+        file.close()
+            .expect("closing a cat test file should succeed");
+    }
+    fn wait_for_output(expected: &str) -> bool {
+        for _ in 0..300 {
+            if test_io::contains(expected) {
+                return true;
+            }
+            crate::kernel::sched::sleep(10);
+        }
+        false
+    }
+    /// Type one command line and wait for the shell to print `expected`
+    fn type_line(line: &[u8], expected: &str) -> bool {
+        test_io::clear();
+        crate::drivers::uart::inject_rx(line);
+        crate::drivers::uart::inject_rx(b"\r");
+        wait_for_output(expected)
+    }
+
+    // 127 bytes of plain text, then a two-byte character whose first byte is
+    // the last of cat's first READ and whose second is the first of its next
+    let mut text = [b'x'; 127 + 2 + 14];
+    text[126] = b'\n';
+    text[127..129].copy_from_slice("\u{e9}".as_bytes());
+    text[129..].copy_from_slice(b" CAT-TEXT-END\n");
+    write_file("CATTEXT.TXT", &text);
+    // 0xFF is not part of any character
+    write_file("CATBAD.BIN", b"bad-file-start \xFFtail");
+    // 0xC3 starts a two-byte character that the file never finishes
+    write_file("CATCUT.TXT", b"cut-file-start \xC3");
+
+    test_io::clear();
+    let handle = crate::kernel::sched::spawn_process("shell").expect("shell spawn should succeed");
+    assert!(
+        wait_for_output("ease> "),
+        "the shell never printed its prompt"
+    );
+
+    assert!(
+        type_line(b"cat CATTEXT.TXT", "\u{e9} CAT-TEXT-END"),
+        "cat did not print the text file to its end with the character that lies across two READs intact (see the console)"
+    );
+    assert!(
+        test_io::contains("xxxxxxxx\n\u{e9} CAT-TEXT-END"),
+        "cat printed the end of the text file but not the line before it"
+    );
+    assert!(
+        type_line(b"cat NOSUCH.TXT CATTEXT.TXT", "\u{e9} CAT-TEXT-END"),
+        "cat did not carry on to the second file after a missing first one"
+    );
+    assert!(
+        test_io::contains("cat: could not open file NOSUCH.TXT"),
+        "cat did not report the missing file"
+    );
+    assert!(
+        type_line(b"cat CATBAD.BIN", "cat: file is not valid text"),
+        "cat did not refuse a file holding a byte that is not text"
+    );
+    assert!(
+        type_line(b"cat CATCUT.TXT", "cat: file is not valid text"),
+        "cat did not refuse a file that ends half way through a character"
+    );
+    assert!(
+        test_io::contains("cut-file-start "),
+        "cat did not print the text before the unfinished character"
+    );
+
+    // Each way out of cat's loop, more times than there are free descriptors
+    for round in 0..8 {
+        assert!(
+            type_line(b"cat CATBAD.BIN", "cat: file is not valid text"),
+            "cat of the bad file failed on round {}: a descriptor is left open when cat stops at a bad byte",
+            round
+        );
+        assert!(
+            type_line(b"cat CATCUT.TXT", "cat: file is not valid text"),
+            "cat of the cut file failed on round {}: a descriptor is left open when cat stops at the end of a cut file",
+            round
+        );
+        assert!(
+            type_line(b"cat CATTEXT.TXT", "\u{e9} CAT-TEXT-END"),
+            "cat of the text file failed on round {}: a descriptor is left open after a file is printed",
+            round
+        );
+    }
+
+    // End the shell: it has no exit command
+    test_io::clear();
+    crate::drivers::uart::inject_rx(b"panic\r");
+    let mut exited = false;
+    for _ in 0..300 {
+        if !process_alive(handle) {
+            exited = true;
+            break;
+        }
+        crate::kernel::sched::sleep(10);
+    }
+    assert!(exited, "the shell did not exit on its panic command");
+}
+
 // READ with a long timeout still returns as soon as input arrives:
 // user_read_timed_input_probe asks for 30 s, the test injects one byte once
 // the probe has parked, and the probe must exit having read exactly it.

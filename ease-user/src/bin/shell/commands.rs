@@ -13,72 +13,70 @@
 
 use crate::args::Args;
 use crate::vt_parse::vt_out;
-use ease_ulib::{STDOUT, chdir, println, write_all};
+use ease_ulib::{FileAccess, STDOUT, chdir, open, print, println, read, write_all};
 
-// /// Reads file content to console
-// #[allow(dead_code)]
-// pub fn cat(console: &mut Console, dir: Dir, arg_str: &str) {
-//     let args = match Args::parse(arg_str, &[], &[]) {
-//         Ok(args) => args,
-//         Err(e) => {
-//             println!("cat: invalid arguments - {:?}", e);
-//             return;
-//         }
-//     };
-//     for filename in args.positionals.as_slice().iter() {
-//         let file = match file::open(file::Access::Read, dir, filename) {
-//             Ok(file_handle) => file_handle,
-//             Err(fs_error) => {
-//                 let _ = writeln!(
-//                     console,
-//                     "cat: {}: could not open file - {:?}",
-//                     filename, fs_error
-//                 );
-//                 break;
-//             }
-//         };
-//         let mut buf = [0u8; 256];
-//         let mut remainder_byte_count = 0;
-//         loop {
-//             let num_bytes = match file::read_at(&file, &mut buf[remainder_byte_count..]) {
-//                 Ok(num_bytes) => num_bytes,
-//                 Err(fs_error) => {
-//                     let _ = writeln!(
-//                         console,
-//                         "cat: {}: Error reading file {:?}",
-//                         filename, fs_error
-//                     );
-//                     break;
-//                 }
-//             };
-//             if num_bytes == 0 {
-//                 break;
-//             }
-//             // Print out the bytes that have arrived so far
-//             let filled_bytes = remainder_byte_count + num_bytes;
-//             match core::str::from_utf8(&buf[..filled_bytes]) {
-//                 Ok(text) => {
-//                     let _ = write!(console, "{}", text);
-//                     remainder_byte_count = 0;
-//                 }
-//                 Err(e) => {
-//                     if e.error_len().is_some() {
-//                         println!("cat: file is not valid text");
-//                         break;
-//                     } else {
-//                         let valid_bytes = e.valid_up_to();
-//                         let valid_text = core::str::from_utf8(&buf[..valid_bytes])
-//                             .expect("already validated that these bytes");
-//                         let _ = write!(console, "{}", valid_text);
-//                         remainder_byte_count = filled_bytes - valid_bytes;
-//                         // Copy the remainder to the beginning for the next read
-//                         buf.copy_within(valid_bytes..filled_bytes, 0);
-//                     }
-//                 }
-//             }
-//         }
-//     }
-// }
+/// Reads file content to console
+///
+/// Converts the read bytes to UTF8 or errors and stops printing
+/// if the text is not valid.
+pub fn cat(arg_str: &str) {
+    let args = match Args::parse(arg_str, &[], &[]) {
+        Ok(args) => args,
+        Err(e) => {
+            println!("cat: invalid arguments - {e}");
+            return;
+        }
+    };
+    for filename in args.positionals.as_slice() {
+        let fd = match open(filename, FileAccess::READ) {
+            Ok(fd) => fd,
+            Err(fs_error) => {
+                println!("cat: could not open file {filename} - {fs_error:?}");
+                continue;
+            }
+        };
+        let mut buf = [0u8; 128];
+        let mut remainder_byte_count = 0;
+        loop {
+            let bytes_read = match read(&fd, &mut buf[remainder_byte_count..], u32::MAX) {
+                Ok(bytes_read) => bytes_read,
+                Err(fs_error) => {
+                    println!("cat: Error reading file {filename} - {fs_error:?}");
+                    break;
+                }
+            };
+            if bytes_read == 0 {
+                if remainder_byte_count != 0 {
+                    // We have a half-constructed character
+                    println!("cat: file is not valid text");
+                }
+                break;
+            }
+            // Print out the bytes that have arrived so far
+            let filled_bytes = remainder_byte_count + bytes_read;
+            match core::str::from_utf8(&buf[..filled_bytes]) {
+                Ok(text) => {
+                    print!("{text}");
+                    remainder_byte_count = 0;
+                }
+                Err(e) => {
+                    if e.error_len().is_some() {
+                        println!("cat: file is not valid text");
+                        break;
+                    } else {
+                        let valid_bytes = e.valid_up_to();
+                        let valid_text = core::str::from_utf8(&buf[..valid_bytes])
+                            .expect("already validated that these bytes");
+                        print!("{valid_text}");
+                        remainder_byte_count = filled_bytes - valid_bytes;
+                        // Copy the remainder to the beginning for the next read
+                        buf.copy_within(valid_bytes..filled_bytes, 0);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Clears the screen.
 pub fn clear() {
@@ -99,15 +97,15 @@ pub fn cd(arg_str: &str) {
         println!("cd: too many arguments");
         return;
     }
-    if let Some(dirname) = args.positionals.pop() {
-        match chdir(dirname) {
-            Ok(_) => {}
-            Err(e) => {
-                println!("cd: error changing directory - {:?}", e);
-            }
-        }
-    } else {
+    let Some(dirname) = args.positionals.pop() else {
         println!("cd: need directory name");
+        return;
+    };
+    match chdir(dirname) {
+        Ok(_) => {}
+        Err(e) => {
+            println!("cd: error changing directory - {:?}", e);
+        }
     }
 }
 
@@ -120,7 +118,7 @@ pub fn echo(arg_str: &str) {
 pub fn help() {
     println!("Available commands:");
     println!("  cd       - Change directory");
-    // println!("  cat      - Read file content to screen");
+    println!("  cat      - Read file text to screen");
     println!("  clear    - Clear the screen");
     println!("  echo     - Print arguments");
     println!("  help     - Show this help");

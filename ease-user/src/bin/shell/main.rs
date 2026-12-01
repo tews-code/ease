@@ -108,7 +108,7 @@ fn execute(line: &str) {
     let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
     let rest = rest.trim();
     match cmd {
-        // "cat" => commands::cat(console, *wd, rest),
+        "cat" => commands::cat(rest),
         "cd" => commands::cd(rest),
         "clear" => commands::clear(),
         // "date" => commands::date(console),
