@@ -16,6 +16,7 @@
 #![no_std]
 
 use core::ops::BitOr;
+use core::ops::Range;
 
 pub mod syscall {
     /// Exit the user process, exiting all threads and releasing all resources
@@ -33,6 +34,8 @@ pub mod syscall {
     pub const OPEN: usize = 5;
     /// Close a file
     pub const CLOSE: usize = 6;
+    /// Read directory entries
+    pub const READDIR: usize = 7;
 
     // Test-only syscalls live at 100+ so real syscall growth never
     // collides. The kernel only wires them up in test builds; a
@@ -95,6 +98,8 @@ pub enum Error {
     NotSupported = 24,
     /// The file has already been opened by another thread with exclusive access
     FileIsBusy = 25,
+    /// An attempt to decode a sequence of bytes has failed
+    CouldNotDecodeBytes = 26,
 }
 
 /// Convert an error number into the Error enum.
@@ -130,6 +135,7 @@ impl TryFrom<usize> for Error {
             v if v == Error::InvalidPath as usize => Ok(Error::InvalidPath),
             v if v == Error::NotSupported as usize => Ok(Error::NotSupported),
             v if v == Error::FileIsBusy as usize => Ok(Error::FileIsBusy),
+            v if v == Error::CouldNotDecodeBytes as usize => Ok(Error::CouldNotDecodeBytes),
             _ => Err(value),
         }
     }
@@ -184,13 +190,19 @@ impl FileAccess {
     pub const APPEND: Self = Self(1 << 3);
     /// Truncate a file, must be combined with WRITE access
     pub const TRUNCATE: Self = Self(1 << 4);
+    /// Open a directory to read the entries. It must not be combined with any other flags.
+    pub const READ_DIR: Self = Self(1 << 5);
 
     // Masks
     /// All valid bits
-    const ALL: usize =
-        Self::READ.0 | Self::WRITE.0 | Self::CREATE.0 | Self::APPEND.0 | Self::TRUNCATE.0;
-    /// READ or WRITE bit set
-    const READ_OR_WRITE: usize = Self::READ.0 | Self::WRITE.0;
+    const ALL: usize = Self::READ.0
+        | Self::WRITE.0
+        | Self::CREATE.0
+        | Self::APPEND.0
+        | Self::TRUNCATE.0
+        | Self::READ_DIR.0;
+    /// READ or WRITE bit set, or a READ_DIR
+    const READ_OR_WRITE_OR_READ_DIR: usize = Self::READ.0 | Self::WRITE.0 | Self::READ_DIR.0;
     /// Flags that need an underlying WRITE
     const FLAGS_NEEDING_WRITE: usize = Self::CREATE.0 | Self::APPEND.0 | Self::TRUNCATE.0;
 
@@ -213,8 +225,12 @@ impl TryFrom<usize> for FileAccess {
         if value & !Self::ALL != 0 {
             return Err(Error::InvalidFileAccess);
         };
-        // Check that the bits include either read or write
-        if value & Self::READ_OR_WRITE == 0 {
+        // Check that the bits include read, write or read directory
+        if value & Self::READ_OR_WRITE_OR_READ_DIR == 0 {
+            return Err(Error::InvalidFileAccess);
+        }
+        // Check that READ_DIR is on its own
+        if value & Self::READ_DIR.0 != 0 && value != Self::READ_DIR.0 {
             return Err(Error::InvalidFileAccess);
         }
         // Check if the flags are attached to a WRITE
@@ -233,6 +249,114 @@ impl BitOr for FileAccess {
     }
 }
 
+/// Maximum size of a directory entry name in bytes. For FAT32 this _includes_ the dot, e.g. "FILE.TXT" is 8 bytes.
+const DIR_ENTRY_NAME_BYTES_MAX: usize = 12;
+
+/// Type to hold a file or directory name in bytes with a length
+#[derive(Debug, PartialEq, Eq)]
+pub struct Name {
+    name: [u8; DIR_ENTRY_NAME_BYTES_MAX],
+    len: usize,
+}
+
+impl Name {
+    /// Create a new name from a &str
+    ///
+    /// Returns the `Name` if successful, or an [Error::InvalidName] if the
+    /// name is zero sized or too long.
+    pub fn new(name: &str) -> Result<Self, Error> {
+        if name.is_empty() || name.len() > DIR_ENTRY_NAME_BYTES_MAX {
+            return Err(Error::InvalidName);
+        }
+        let mut name_array = [0u8; DIR_ENTRY_NAME_BYTES_MAX];
+        name_array[..name.len()].copy_from_slice(name.as_bytes());
+        Ok(Self {
+            name: name_array,
+            len: name.len(),
+        })
+    }
+
+    /// Get a name as a &str
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len])
+            .expect("should only store names that are valid utf8")
+    }
+}
+
+/// Kinds of entries in a directory
+pub enum DirEntry {
+    File { name: Name, size: u32 },
+    Directory { name: Name },
+}
+
+impl DirEntry {
+    /// Byte offset for the entry type
+    const TYPE: usize = 0;
+    /// Byte offset range of the name
+    const NAME: Range<usize> = Self::TYPE + 1..Self::TYPE + 1 + DIR_ENTRY_NAME_BYTES_MAX;
+    /// Byte offset of the name length in bytes
+    const NAME_LEN: usize = Self::NAME.end;
+    /// Byte offset of the file size
+    const SIZE: Range<usize> = Self::NAME_LEN + 1..Self::NAME_LEN + 5;
+    /// The number of bytes in the encoded byte stream
+    const DIR_ENTRY_BYTES_LEN: usize = Self::SIZE.end;
+
+    /// Get the Name from either variant
+    pub fn name(&self) -> &Name {
+        match self {
+            Self::File { name, .. } | Self::Directory { name } => name,
+        }
+    }
+
+    /// Encode the directory entry as a byte slice
+    pub fn encode(&self) -> [u8; Self::DIR_ENTRY_BYTES_LEN] {
+        let mut buf = [0u8; Self::DIR_ENTRY_BYTES_LEN];
+        let name = self.name().as_str();
+        let len = name.len();
+        buf[Self::NAME.start..Self::NAME.start + len].copy_from_slice(name.as_bytes());
+        buf[Self::NAME_LEN] = len as u8; // Cannot truncate as we don't allow names as long as 255 bytes
+        match self {
+            Self::File { size, .. } => {
+                buf[Self::TYPE] = b'f';
+                buf[Self::SIZE].copy_from_slice(&size.to_le_bytes());
+                buf
+            }
+            Self::Directory { .. } => {
+                buf[Self::TYPE] = b'd';
+                buf
+            }
+        }
+    }
+
+    /// Decode bytes into a directory entry
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != Self::DIR_ENTRY_BYTES_LEN {
+            return Err(Error::CouldNotDecodeBytes);
+        }
+        let len = bytes[Self::NAME_LEN] as usize;
+        if len > DIR_ENTRY_NAME_BYTES_MAX || len == 0 {
+            return Err(Error::CouldNotDecodeBytes);
+        }
+        // Convert the bytes to a &str
+        let Ok(name) = str::from_utf8(&bytes[Self::NAME.start..Self::NAME.start + len]) else {
+            return Err(Error::CouldNotDecodeBytes);
+        };
+        // Convert the &str to a Name
+        let name = Name::new(name).map_err(|_| Error::CouldNotDecodeBytes)?;
+        match bytes[Self::TYPE] {
+            b'f' => {
+                let size_bytes = bytes[Self::SIZE]
+                    .try_into()
+                    .expect("size is four bytes for u32");
+                let size = u32::from_le_bytes(size_bytes);
+                Ok(Self::File { name, size })
+            }
+            b'd' => Ok(Self::Directory { name }),
+            _ => Err(Error::CouldNotDecodeBytes),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +366,7 @@ mod tests {
     const C: FileAccess = FileAccess::CREATE;
     const A: FileAccess = FileAccess::APPEND;
     const T: FileAccess = FileAccess::TRUNCATE;
+    const D: FileAccess = FileAccess::READ_DIR;
 
     fn accepted(access: FileAccess) -> bool {
         FileAccess::try_from(access.raw()) == Ok(access)
@@ -253,7 +378,7 @@ mod tests {
 
     #[test]
     fn each_constant_is_one_distinct_bit() {
-        let all = [R, W, C, A, T];
+        let all = [R, W, C, A, T, D];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a.raw().count_ones(), 1, "constant {i} is not a single bit");
             for b in &all[i + 1..] {
@@ -310,7 +435,12 @@ mod tests {
     #[test]
     fn unknown_bits_are_refused() {
         // The first bit past the known ones, alone and with valid access
-        let unknown = 1 << 5;
+        let unknown = 1 << 6;
+        assert_eq!(
+            unknown & FileAccess::ALL,
+            0,
+            "bit 6 has become a known flag"
+        );
         assert!(refused(unknown));
         assert!(refused(unknown | R.raw()));
         assert!(refused(unknown | (R | W).raw()));
@@ -319,18 +449,42 @@ mod tests {
     }
 
     #[test]
-    fn every_five_bit_value_follows_the_three_rules() {
+    fn read_dir_alone_is_accepted() {
+        assert!(accepted(D));
+    }
+
+    #[test]
+    fn read_dir_with_anything_else_is_refused() {
+        // A directory is only listed: no other bit has a meaning with it
+        assert!(refused((D | R).raw()), "read");
+        assert!(refused((D | W).raw()), "write");
+        assert!(refused((D | R | W).raw()), "read and write");
+        assert!(refused((D | C).raw()), "create");
+        assert!(refused((D | A).raw()), "append");
+        assert!(refused((D | T).raw()), "truncate");
+        assert!(refused((D | W | C).raw()), "write, create");
+        assert!(refused((D | R | W | C | A | T).raw()), "everything");
+    }
+
+    #[test]
+    fn every_six_bit_value_follows_the_rules() {
         // Exhaustive over the known bits, against the rules stated plainly:
-        // at least one of read/write, and any flag needs write.
-        for raw in 0..(1usize << 5) {
+        // read-dir stands alone; otherwise at least one of read/write, and
+        // any flag needs write.
+        for raw in 0..(1usize << 6) {
             let read = raw & R.raw() != 0;
             let write = raw & W.raw() != 0;
             let flag = raw & (C.raw() | A.raw() | T.raw()) != 0;
-            let valid = (read || write) && (!flag || write);
+            let dir = raw & D.raw() != 0;
+            let valid = if dir {
+                raw == D.raw()
+            } else {
+                (read || write) && (!flag || write)
+            };
             assert_eq!(
                 FileAccess::try_from(raw).is_ok(),
                 valid,
-                "raw {raw:#07b}: read={read} write={write} flag={flag}"
+                "raw {raw:#08b}: read={read} write={write} flag={flag} dir={dir}"
             );
         }
     }
@@ -346,5 +500,162 @@ mod tests {
         assert!(!R.contains(rw), "read does not contain read-and-write");
         assert!(!(W | C).contains(W | T), "shares write, lacks truncate");
         assert!((W | C | T).contains(W | T));
+    }
+
+    // ----- Name -----
+
+    #[test]
+    fn name_keeps_the_text_it_was_given() {
+        assert_eq!(Name::new("A").unwrap().as_str(), "A");
+        assert_eq!(Name::new("FILE.TXT").unwrap().as_str(), "FILE.TXT");
+        // The longest 8.3 name fills the storage exactly
+        assert_eq!(Name::new("LONGNAME.TXT").unwrap().as_str(), "LONGNAME.TXT");
+    }
+
+    #[test]
+    fn name_refuses_empty_and_too_long() {
+        assert_eq!(Name::new(""), Err(Error::InvalidName));
+        assert_eq!(Name::new("LONGNAME1.TXT"), Err(Error::InvalidName));
+    }
+
+    #[test]
+    fn name_length_limit_counts_bytes_not_characters() {
+        // Six characters of two bytes each: exactly 12 bytes, accepted
+        assert_eq!(Name::new("éééééé").unwrap().as_str(), "éééééé");
+        // Seven characters, 14 bytes: refused although under 12 characters
+        assert_eq!(Name::new("ééééééé"), Err(Error::InvalidName));
+    }
+
+    // ----- DirEntry -----
+    //
+    // The record on the wire, 18 bytes:
+    //   0        type, b'f' or b'd'
+    //   1..13    name, padded with zeros
+    //   13       length of the name in bytes
+    //   14..18   file size, little-endian (zero for a directory)
+
+    fn file(name: &str, size: u32) -> DirEntry {
+        DirEntry::File {
+            name: Name::new(name).unwrap(),
+            size,
+        }
+    }
+
+    fn directory(name: &str) -> DirEntry {
+        DirEntry::Directory {
+            name: Name::new(name).unwrap(),
+        }
+    }
+
+    /// A valid encoded file entry to damage in the refusal tests
+    fn valid_record() -> [u8; 18] {
+        *b"fFILE.TXT\0\0\0\0\x08\x04\x03\x02\x01"
+    }
+
+    fn refused_record(bytes: &[u8]) -> bool {
+        matches!(DirEntry::decode(bytes), Err(Error::CouldNotDecodeBytes))
+    }
+
+    #[test]
+    fn the_record_is_18_bytes_whatever_the_machine() {
+        // The size must come from the layout above, not from how the
+        // compiler lays out DirEntry in memory: that differs between the
+        // host (64-bit) and the target (32-bit).
+        assert_eq!(file("A", 0).encode().len(), 18);
+    }
+
+    #[test]
+    fn a_file_encodes_to_the_documented_bytes() {
+        let bytes = file("FILE.TXT", 0x0102_0304).encode();
+        assert_eq!(&bytes[..], &valid_record()[..]);
+    }
+
+    #[test]
+    fn a_directory_encodes_to_the_documented_bytes() {
+        let bytes = directory("DOCS").encode();
+        assert_eq!(&bytes[..], b"dDOCS\0\0\0\0\0\0\0\0\x04\0\0\0\0");
+    }
+
+    #[test]
+    fn a_file_survives_encode_then_decode() {
+        for (name, size) in [("A", 0), ("FILE.TXT", 1234), ("LONGNAME.TXT", u32::MAX)] {
+            let decoded = DirEntry::decode(&file(name, size).encode()).unwrap();
+            let DirEntry::File {
+                name: got_name,
+                size: got_size,
+            } = decoded
+            else {
+                panic!("{name}: decoded as a directory");
+            };
+            assert_eq!(got_name.as_str(), name);
+            assert_eq!(got_size, size, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_directory_survives_encode_then_decode() {
+        for name in ["D", "DOCS", "LONGNAME.DIR"] {
+            let decoded = DirEntry::decode(&directory(name).encode()).unwrap();
+            let DirEntry::Directory { name: got_name } = decoded else {
+                panic!("{name}: decoded as a file");
+            };
+            assert_eq!(got_name.as_str(), name);
+        }
+    }
+
+    #[test]
+    fn the_valid_record_decodes() {
+        // Guards the refusal tests below: each damages this record in one
+        // place, so it has to be accepted when left alone.
+        let DirEntry::File { name, size } = DirEntry::decode(&valid_record()).unwrap() else {
+            panic!("decoded as a directory");
+        };
+        assert_eq!(name.as_str(), "FILE.TXT");
+        assert_eq!(size, 0x0102_0304);
+    }
+
+    #[test]
+    fn decode_refuses_the_wrong_number_of_bytes() {
+        let record = valid_record();
+        assert!(refused_record(&[]), "empty");
+        assert!(refused_record(&record[..17]), "one byte short");
+        let mut long = [0u8; 19];
+        long[..18].copy_from_slice(&record);
+        assert!(refused_record(&long), "one byte long");
+    }
+
+    #[test]
+    fn decode_refuses_an_unknown_type() {
+        let mut record = valid_record();
+        record[0] = b'x';
+        assert!(refused_record(&record));
+    }
+
+    #[test]
+    fn decode_refuses_a_name_length_past_the_storage() {
+        let mut record = valid_record();
+        record[13] = 13;
+        assert!(refused_record(&record), "13");
+        record[13] = 255;
+        assert!(refused_record(&record), "255");
+    }
+
+    #[test]
+    fn decode_refuses_an_empty_name() {
+        let mut record = valid_record();
+        record[13] = 0;
+        assert!(refused_record(&record));
+    }
+
+    #[test]
+    fn decode_refuses_a_name_that_is_not_text() {
+        let mut record = valid_record();
+        record[1] = 0xFF; // never valid in UTF-8
+        assert!(refused_record(&record), "invalid byte");
+        // A length that cuts a two-byte character in half
+        let mut record = valid_record();
+        record[1..3].copy_from_slice("é".as_bytes());
+        record[13] = 1;
+        assert!(refused_record(&record), "half a character");
     }
 }
