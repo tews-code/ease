@@ -1,0 +1,460 @@
+Second use
+==========
+
+The rule: nothing becomes shared or general until it has two real users.
+One user gives a guess at the right shape; two give evidence.
+
+This file has two parts.
+
+  Part 1, waiting for a second use. Things that exist once and should
+  stay that way until a second user appears. Each waits for an event,
+  its trigger, not for a date. When a change is the second use of
+  something listed, do what the item says (as its own commit) and
+  delete it.
+
+  Part 2, already written more than once. The same concept found in
+  two or more places by a review of the whole code base on 2026-12-02.
+  These have their second user already; what they wait for is time.
+  Deferred as a project of its own: review each, then rework or decide
+  to leave it.
+
+Small tidy-ups for the work in hand live in docs/cleanup.txt, planned
+features in docs/todo.txt, and fun ideas in docs/someday.txt.
+
+
+Part 1: waiting for a second use
+================================
+
+Each item says:
+  First:    what exists today, and where.
+  Trigger:  what a second use would look like.
+  Then:     what to do when it appears.
+
+[ ] StackVec for user programs and ABI types.
+    First:    StackVec in the kernel's collections
+              (ease/src/kernel/collection/stackvec.rs): an array with a
+              length, storage inside the value, no heap.
+    Trigger:  a user program without a heap needs a small growable
+              buffer, or a type in ease-abi needs inline storage with a
+              length. (The directory entry's name is not this: it wants
+              a type of its own that guarantees valid text.)
+    Then:     move StackVec to a small library crate that the kernel
+              and ease-ulib both depend on. Not into ease-abi, which
+              describes the boundary and nothing else.
+
+[ ] Encoding an ABI type to bytes and back.
+    First:    DirEntry in ease-abi (the READDIR record): encode writes
+              its fields into a fixed-size byte array at named
+              positions, decode reads one back and checks it.
+    Trigger:  a second type that crosses the syscall boundary as bytes
+              with structure inside (more than a number in a register
+              or a plain buffer of bytes).
+    Then:     look at what the two share (named positions, the length
+              check, little-endian integers, the error for bad bytes)
+              and pull out only that, as a helper or a small trait.
+
+
+Part 2: already written more than once
+======================================
+
+From a read-only review of the whole code base, 2026-12-02, at commit
+15ae64d plus the uncommitted DirEntry work in ease-abi. Nothing was
+built or run for it. Line numbers are from that day and will move.
+
+  (checked)  the copies were compared by hand against the code.
+  no mark    as reported by the review, with locations, not compared.
+
+Paths are under ease/src unless they start with a crate name. Within
+each group the strongest candidates come first.
+
+Not included, by decision: the kernel spinlocks and the ease-ulib
+spinlock stay separate (the kernel one turns interrupts off, the user
+one cannot). The old kernel shell in ease/src/shell goes when the port
+to the user shell is finished; it has no caller left.
+
+Scheduler and sync
+------------------
+
+[ ] "Pick the next thread" scan, twice. (checked)
+    kernel/sched/stride.rs:72-110   pick_next_ready_mut
+    kernel/sched/stride.rs:114-166  pick_next_if_fairer_mut
+    Same loop, same predicates (affinity, not-stealing, priority),
+    same idle fallback, same return. The second adds the current
+    thread as a candidate and a hysteresis test. The not-stealing rule
+    is a correctness rule kept in step by hand in two places.
+
+[ ] The tail of a context switch, twice.
+    kernel/sched/stride.rs:554-594  in reschedule
+    kernel/sched/stride.rs:631-653  in schedule
+    Also the slice bookkeeping at 494-500 and 616-622.
+    Differ only in the PostSwitch state given to the outgoing thread.
+    Care needed: the frame must survive on the suspended stack, so a
+    helper has to keep the same shape when inlined.
+
+[ ] WaitQueue wait loop, with and without a deadline.
+    kernel/sync/waitqueue.rs:122-162  wait_with_interruptible
+    kernel/sync/waitqueue.rs:181-231  wait_with_interruptible_until
+    kernel/console_input.rs:57-72 and 84-106: the two callers carry
+    the same closure (read the UART, then the keyboard).
+    kernel/syscall.rs: try_read's console arm has two branches that
+    differ only in which of the two it calls. (checked)
+    One loop over an optional deadline would serve all of them.
+
+[ ] Completion wait loop, three times.
+    kernel/sync/completion.rs:47-72   wait
+    kernel/sync/completion.rs:74-95   wait_with_deadline
+    kernel/sync/completion.rs:99-124  wait_interruptible
+    The same two axes as the WaitQueue item (deadline, interruptible).
+    Folding these three into one: likely. Sharing a core with
+    WaitQueue: probably not, Completion is single-waiter and latched
+    on purpose.
+
+[ ] "Kick the right hart after making a thread runnable", three times.
+    kernel/sched/spawn.rs:59-65     finish_spawn
+    kernel/sched/stride.rs:774-781  wake_by_handle
+    kernel/sched/process.rs:565-573 evict_sibling_threads
+    The last also repeats wake_by_handle's unpark step by hand.
+    Related: the effective-pass formula at stride.rs:459-462 restates
+    ControlBlock::stride_forward (kernel/sched/thread.rs:104-108).
+
+[ ] Two ways to ask for the current thread's QoS. (checked)
+    kernel/percpu.rs:236-241        reads the per-hart copy, no lock
+    kernel/sched/stride.rs:873-881  takes the scheduler lock
+    kernel/sync/waitqueue.rs:191 uses the locking one; sched/mod.rs
+    and drivers/virtio/blk.rs use the other.
+
+[ ] "The current thread's process" and friends, in process.rs.
+    Current process lookup, four times: kernel/sched/process.rs
+    612-615, 688-691, 744-747, 785-788.
+    User-context lookup, twice: 717-724, 760-767.
+    PMP re-arm, twice: stride.rs:193-200 and process.rs:768-772.
+    "This TCB belongs to this process", three times: thread.rs:373,
+    thread.rs:400, process.rs:545 (ControlBlock::process() exists).
+    Alive check done two ways: process.rs:727 and 749 against
+    get_alive() at 264-270.
+    Blocked-until set by hand at process.rs:650-655 although
+    set_self_blocked_until exists (stride.rs:850-855).
+
+[ ] User-thread creation written out twice.
+    kernel/sched/spawn.rs:136-173  spawn_user_thread
+    kernel/sched/spawn.rs:212-254  spawn_process
+    Two stack allocations and the acquire call, the same apart from
+    the return address given to the new thread.
+
+[ ] Per-hart stack symbols and "which hart am I" selection. (checked:
+    the symbols are declared in 7 files)
+    kernel/sched/stride.rs:224-263, kernel/panic.rs:17-22 and
+    147-171, kernel/trap.rs:18-21 and 80-84, kernel/profile.rs:245-271,
+    kernel/stack.rs:122-161.
+    One function returning (base, top) for a hart's IRQ stack, and one
+    for its idle stack, would be the single owner.
+    Paint-stack only: "print kernel and user watermark for a TCB" at
+    kernel/sched/thread.rs:339-364 and stride.rs:359-387.
+
+[ ] set_self_blocked / set_self_blocked_until / set_self_running:
+    three bodies differing in the state assigned.
+    kernel/sched/stride.rs:843-862. Weak.
+
+[ ] Deadline constructors: four over two axes, the ms-to-cycles
+    expression repeated. kernel/sched/deadline.rs:41-71. Weak.
+
+Syscall boundary
+----------------
+
+[ ] The per-syscall wrapper: run try_x, write a0 and a1. Six copies.
+    (checked)
+    kernel/syscall.rs: alloc 176-189, close 253-264, chdir 289-300,
+    open 322-337, read 364-380, write 452-467.
+    Differ in argument count and in what Ok carries. Only alloc
+    zeroes a2 on error, so they have begun to drift. READDIR will be
+    the seventh.
+    In the same file: build and validate a user buffer, three times
+    (236-240, 399-406, 489-496); the length-capped slice of the kernel
+    buffer, three times (418, 428, 440); "Interrupted means exit",
+    three times (421-423, 432-434, 505-507).
+
+[ ] The list of syscalls, in two matches. (checked)
+    kernel/syscall.rs:31-36  handle_ecall decides "divert"
+    kernel/syscall.rs:83-88  handle_diverted_user_thread decides
+                             "which function"
+    TEST_MUTEX_BLOCK likewise at 50-58 and 95-96.
+    A new syscall needs both edits. Missing the first logs an unknown
+    ecall; missing the second panics.
+
+[ ] ease_abi::Error: the variants written out twice by hand.
+    ease-abi/src/lib.rs:50-104   the enum
+    ease-abi/src/lib.rs:110-143  TryFrom<usize>, one arm per variant
+    A variant without its arm compiles. The kernel then returns a
+    number that ease-ulib turns into a panic. No test covers it.
+    Cheapest guard: a host test that every number converts back.
+
+[ ] ease-ulib ecall0/1/1_ret2/2/3/4: six blocks, six identical decode
+    tails. (checked)
+    ease-ulib/src/syscall.rs:143-280
+    The tail ("0 is Ok, anything else converts to Error") is one
+    function. The asm could also be one block with unused arguments
+    passed as 0; whether that is wanted is a question of clarity and
+    of user text size, not of what is possible.
+
+[ ] The "no timeout" value for READ, u32::MAX, has no name. (checked)
+    kernel/syscall.rs:414-415; ease-ulib/src/syscall.rs:70-72 (doc);
+    ease-user/src/bin/shell/main.rs:156-160; shell/commands.rs:41;
+    wait-exit.rs:15; read-probe.rs:40 and race-probe.rs:49 (each
+    declares its own NO_TIMEOUT); programs/test_programs.rs:291, 343,
+    1002.
+    One constant in ease-abi, re-exported by ease-ulib.
+
+[ ] Limits known to user programs only as literals.
+    "First file descriptor is 3": close-probe.rs:37, read-probe.rs:36,
+    race-probe.rs:44. "Last slot is 7": close-probe.rs:41,
+    race-probe.rs:47. Literals 7, 8 and 0/1/2 through
+    programs/test_programs.rs. open-probe.rs:20-27 builds a 129-byte
+    path by hand for MAX_PATH_TEXT + 1.
+    Cause: ease-user sees only what ease-ulib re-exports, which is
+    FileAccess and ascii.
+
+[ ] The kernel's 128-byte READ and WRITE buffers, known to user code
+    by comment. kernel/syscall.rs:18-19; ease-ulib/src/syscall.rs:77;
+    shell/commands.rs:38; several tests sized to exceed it.
+    Weak, and goes away with the direct-copy READ item in todo.txt.
+
+[ ] fd.rs: the same lock, look up, expect sequence in each function.
+    (checked)
+    kernel/fd.rs:79-83, 90-95, 102-108, 115-121, 129-137, 144-151.
+
+[ ] "Kill this user thread through the frame", three times.
+    kernel/syscall.rs:45-46, kernel/trap.rs:156-157 and 245-246.
+    Two lines each. Weak.
+
+File system
+-----------
+
+[ ] Open-file state: snapshot, volume operation, write back.
+    fs/file.rs: lseek 213-218, read_at 252-273, write_at 275-290,
+    truncate 318-321.
+    read_at and write_at take the table lock inside the volume lock;
+    lseek and truncate take it outside. Looks accidental.
+    Saving metadata, twice: FileHandle::close 173-181 and Drop
+    191-199. (checked)
+    OpenFile (33-40) and OpenFileSnapshot (43-49) hold the same
+    fields, joined by a field-by-field From (51-61) and set_snapshot
+    (81-90). The same table lookup with the same expect, three times:
+    82-85, 97-100, 110-113.
+
+[ ] Writing or deleting a directory entry at a location.
+    Write a FileInfo into a slot, four times: fs/volume.rs:272-277,
+    289-292, 478-481, 698-701.
+    Mark an entry deleted, twice, comment included: 421-426 and
+    550-555. (checked)
+    "Must not already exist" match, twice: 241-245 and 460-464.
+    Check the mkdir write-count benchmark gate (fs/bench.rs:47-48)
+    if the double write at 272-277 becomes two calls.
+
+[ ] FAT entry location worked out twice. (checked)
+    fs/volume.rs:126-133 fat_entry and 150-155 set_fat_entry.
+    Also FAT16 and FAT32 codec pairs in fs/fat.rs (150-172, 185-208)
+    with a dispatch on the volume type at each caller. The location
+    helper is uncontroversial; merging the codecs is taste.
+
+[ ] Walking a cluster chain, five places.
+    fs/volume.rs:214-217 (to the end), 572-579 (N links), 523-532
+    (walk and free), 753-756 and 504-514 (one step).
+    Differ in what happens at the end of the chain.
+
+[ ] Little-endian fields read three ways.
+    fs/bpb.rs:90-133 and fs/mbr.rs:113-124: literal offsets, bytes
+    listed by hand. fs/dir.rs:228-244: named offsets, still byte by
+    byte. fs/fat.rs:186, 198. Writers use to_le_bytes
+    (fs/dir.rs:256-272).
+    The boot signature check is the same at fs/bpb.rs:81 and
+    fs/mbr.rs:138.
+    Related: Part 1's item on encoding an ABI type.
+
+[ ] Dir and first-cluster conversion; where a directory starts.
+    "0 means root", twice: fs/volume.rs:366-369 and 397-400. The
+    other direction at 265-268. Directory start by (dir, volume
+    type), twice: 209-211 and 708-716.
+
+[ ] Block cache: "does this buffer hold this block", five copies.
+    fs/blockcache.rs:37-40, 100-103, 129-132, and twice in its tests.
+    Write then invalidate on error, twice: 85-89 and 107-110.
+
+Drivers and architecture
+------------------------
+
+[ ] virtio block: the read path and the write path. (checked)
+    drivers/virtio/blk.rs: submit_read 151-163 and submit_write
+    186-203; finish_read 166-183 and finish_write 206-221; read_block
+    247-257 and write_block 259-269.
+    Differ in request type, one descriptor flag and one data copy.
+
+[ ] "Pop a queue into a byte slice" reader, twice. (checked)
+    drivers/uart.rs:325-359 and drivers/keyboard.rs:40-72.
+    Differ in the queue length only. Natural home: a method on
+    spsc::Consumer.
+    Related: "push the whole sequence or nothing" twice in
+    drivers/keyboard.rs, 82-90 (test only) and 293-301.
+
+[ ] CSR readers written by hand beside a macro that makes them.
+    arch/csr.rs:5-28 is the macro. By hand: mcause 74-84, mepc 90-96,
+    mhartid 101-107, mtval 116-122, and an mstatus read in
+    arch/interrupts.rs:98-102. enable_bits twice: 132-137, 151-156.
+    A read-only form of the macro would cover them.
+
+[ ] MMIO set-bits helpers in three drivers.
+    drivers/virtio/mod.rs:47-49, drivers/plic.rs:30-32,
+    drivers/uart.rs:287-302 (three).
+    A "fence before kicking a device" helper exists in
+    arch/mmio.rs:47-49; drivers/virtio/queue.rs:168 and
+    drivers/ramfb.rs:82 use fence(SeqCst) instead.
+    drivers/ramfb.rs:86-90 writes MMIO with write_volatile directly.
+
+[ ] The 30-register trap frame save list, twice.
+    arch/trap.rs:191-220 and 311-340; the matching load list at
+    265-294. Possibly deliberate: explicit asm is easier to read and
+    check. Only three of the offsets are asserted.
+
+[ ] Virtqueue descriptor writes: four unsafe blocks that a method on
+    the queue would replace. drivers/virtio/blk.rs:102-138,
+    drivers/virtio/input.rs:152-162. Weak.
+
+[ ] Modifier key list in both the press and release arms.
+    drivers/keyboard.rs:194-201 and 246-253. Weak.
+
+Kernel, other
+-------------
+
+[ ] Panic handler: the canary report, four times. (checked)
+    kernel/panic.rs:147-165, 167-185, 188-202, 203-217.
+    Every message in the handler is also written twice by hand, once
+    to each output: about 14 pairs.
+
+[ ] Allocator dispatch tables.
+    kernel/alloc/kalloc.rs:82-91 and 93-102: the same size-class
+    match in alloc and dealloc. kernel/alloc/mod.rs:105-114 and
+    120-128: the same pool match. kernel/alloc/buddy.rs:268-273 and
+    317-319: layout to order. buddy.rs:137-139 works out the buddy
+    offset inline though buddy_offset exists (212-214).
+    Awkward to merge: the slabs have different const-generic types.
+
+[ ] Bitmap and AtomicBitmap share word_and_mask, the asserts in new()
+    and Debug word for word. kernel/collection/bitmap.rs:25-145 and
+    154-268. The storage difference is essential. Weak.
+
+[ ] userloader: the same three segment sizes worked out in both arms
+    of Plan::from_image (kernel/sched/userloader.rs:95-133); the
+    region lookup repeated six times in copy_user_image (143-196);
+    the user-section symbols declared in userloader.rs:17-28 and
+    usermem.rs:27-31.
+
+[ ] Diagnostics only. irqsoff "find the site or take the first free
+    slot", three times (kernel/irqsoff.rs:413-421, 476-486, 507-517).
+    Trace ring-slot claim, three times (kernel/sched/trace.rs:196,
+    205, 293), the same idea as ProfileBuf::push (profile.rs:107).
+
+User programs and tests
+-----------------------
+
+[ ] The path to a user blob, in every include_bytes!. (checked: 12)
+    programs/mod.rs:14-18 and programs/test_programs.rs, one per
+    program. A three-line macro. The same path is also in
+    ease-user/scripts/userblob.sh:11.
+
+[ ] User shell: parse the arguments or print an error, per command.
+    ease-user/src/bin/shell/commands.rs: cat 23-29 and cd 89-95 live;
+    eight more in the commented-out commands waiting to be ported.
+    Each commented command also has its own table of error messages.
+    Best settled before the rest are ported. A way to print an
+    ease_abi::Error as words, in one place, would serve them all.
+
+[ ] Probe helpers. pattern() in read-probe.rs:44-46, race-probe.rs:
+    72-74 and the kernel tests (kernel/sched/tests.rs, probe_file_byte).
+    report() in close-probe.rs and open-probe.rs. ease-user has no
+    library target to hold them. Weak.
+
+[ ] In-kernel test programs against the ease-user blobs.
+    programs/test_programs.rs has its own raw ecall helpers
+    (user_write, user_read_timed, user_alloc, user_chdir, ...) that
+    mirror ease-ulib's. Sharing the asm is not wanted: they must live
+    in .user_text and return the raw pair on purpose. The overlap to
+    look at is whole probes that exist both ways: user_print_probe
+    and print-probe, user_fault_now and fault-exit, user_spin_forever
+    and spin-forever, user_test and clean-exit.
+    The "print OK or FAIL and a mask" tail is written five times in
+    the file (384-406, 498-521, 575-596, 775-791, 926-947).
+
+[ ] Test helpers. "Spawn a worker and poll an atomic until done",
+    four times in drivers/uart.rs (594-601, 785-790, 870-874,
+    946-951). uart.rs:514-535 re-implements bench.rs's min_avg. Five
+    allocator counters re-declared in buddy.rs, slab.rs and bump.rs.
+    fs/bpb.rs:323-357: two builders that differ in numbers only.
+
+Looked at and left alone
+------------------------
+
+So that a later review does not report them again.
+
+  - RingBuf and spsc::Queue: different contracts (overwrite the
+    oldest; bounded and lock-free).
+  - Mutex, WaitQueue and Completion as three ways to wait: wake one
+    with hand-off, wake all, latch. Merging them is a redesign.
+  - The three lock guards: their Drop is the point of each.
+  - Per-hart copies that need their own link section: trap_handler,
+    switch_to, the resume trampolines, PERCPU_HART0/1, the boot
+    sequences.
+  - The 13-register list in arch/context.rs: a different frame from
+    the trap frame.
+  - The two user-copy routines in arch/uaccess.rs: where the fault
+    label sits is the whole content.
+  - Kernel and ease-ulib print macros and fmt writers: a different
+    sink each, a few lines each.
+  - Kernel and ease-ulib panic handlers: nothing in common.
+  - fd::Entry and fd::Kind; fs::file::Access and ease_abi::FileAccess;
+    thread::State and PostSwitch: two forms on purpose.
+  - fd Table::open and Arena::add: the fd number is the index, with
+    no generation.
+  - copy_to_user and copy_from_user: mirror images by nature.
+  - The From<...> for ease_abi::Error impls: each maps a different
+    source.
+  - print! and dprint! in io.rs: two paths on purpose.
+  - TooManyOpenFiles in both fs::Error and fd::Error: two different
+    tables.
+  - The torn-read loop for a 64-bit counter in arch/csr.rs and
+    drivers/clint.rs: one is a CSR, the other MMIO.
+
+
+Found by the same review, not duplication
+=========================================
+
+Recorded here so that they are not lost. The first two are a gap and a
+possible bug, not things to consolidate, and may belong somewhere else.
+(The FAT32 reserved-bits bug found by this review is in
+docs/cleanup.txt.)
+
+[ ] The conversion from fs::Error to ease_abi::Error ends in a
+    catch-all. (checked: the catch-all; not checked: the list)
+    kernel/syscall.rs:133-147. Reported: AlreadyExists,
+    DirectoryIsCurrent, DirectoryNotEmpty, DirFull, DiskFull and
+    FileInUse have names on both sides and still reach user space as
+    FileSystemError. A match with no catch-all would make the
+    compiler ask about each new file-system error.
+
+[ ] Trace feature: write_snapshot (kernel/sched/trace.rs:182-192) is
+    reported not to reset `light` or clear the thread slots, so a
+    reused ring slot can show stale rows. Not checked.
+
+[ ] Dead code. (checked)
+    kernel/percpu.rs:179-196 set_current_thread_unchecked: no caller,
+    and its body is the same as set_current_thread.
+    kernel/sched/stride.rs:828-841 unpark_by_handle: its only caller
+    is a wrapper marked allow(dead_code) at sched/mod.rs:232.
+    ease-user: clean-exit, spin-forever and fault-exit are built but
+    not in any program table and never run.
+    drivers/virtio/queue.rs:82-86 VirtioVirtq::zeroed: reported as an
+    unused twin of the Box::new_zeroed path at 120-122.
+
+[ ] Small. arch/csr.rs's macro doc says "Write the PMP" for every
+    CSR. The test-header comment pasted into ringbuf.rs, stackvec.rs
+    and spsc.rs still says "SpscRingBuf". kernel/alloc/slab.rs:306
+    mentions a FreeBlockList that has gone. fs/mod.rs:192-199 and
+    fs/mbr.rs:156-161 have branches that return the same thing.

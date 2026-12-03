@@ -175,3 +175,12 @@ Planned features and roadmap work live in docs/todo.txt, not here.
     report a result. One helper that writes a Result into the frame
     would shorten every handler; the chdir / try_chdir pair already
     points that way.
+
+[ ] FAT32: the four reserved bits of a FAT entry are cleared on every
+    write. Found 2026-12-02 by the duplication review (by reading, not
+    by a failing test).
+    fs/volume.rs:161 (set_fat_entry) passes the first byte of the
+    current entry to as_bytes_32, which keeps the top four bits of
+    what it is given. It needs all four bytes, as fat_entry reads them
+    just above. The unit tests pass because they call as_bytes_32
+    with a whole u32; a test through set_fat_entry would catch it.
