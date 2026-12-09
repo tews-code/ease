@@ -78,14 +78,19 @@ pub(crate) fn handle_diverted_user_thread(frame: &mut trap::Frame, syscall: usiz
         interrupts::with_interrupts_enabled(|| {
             // If this is a condemned thread, exit before entering a (possibly blocking) syscall
             sched::exit_user_thread_if_needs_exit();
+            // Get local copies of the frame registers to reduce lines of code below
+            let a0 = Untrusted::new(frame.a0);
+            let a1 = Untrusted::new(frame.a1);
+            let a2 = Untrusted::new(frame.a2);
+            let a3 = Untrusted::new(frame.a3);
             // Call the syscall function
             match syscall {
-                syscall::ALLOC => alloc(frame),
-                syscall::CHDIR => chdir(frame),
-                syscall::CLOSE => close(frame),
-                syscall::OPEN => open(frame),
-                syscall::READ => read(frame),
-                syscall::WRITE => write(frame),
+                syscall::ALLOC => set_frame_for_return::<(usize, usize)>(frame, try_alloc(a0)),
+                syscall::CHDIR => set_frame_for_return::<()>(frame, try_chdir(a0, a1)),
+                syscall::CLOSE => set_frame_for_return::<()>(frame, try_close(a0)),
+                syscall::OPEN => set_frame_for_return::<usize>(frame, try_open(a0, a1, a2)),
+                syscall::READ => set_frame_for_return::<usize>(frame, try_read(a0, a1, a2, a3)),
+                syscall::WRITE => set_frame_for_return::<usize>(frame, try_write(a0, a1, a2)),
 
                 // Test-only: the LOCK-HOLDING exemplar of the interruptible-wait
                 // discipline. The guard lives in an inner scope: on Err(Interrupted)
@@ -170,15 +175,40 @@ impl TryFrom<ease_abi::FileAccess> for fs::file::Access {
     }
 }
 
-/// Allocate heap memory for a user process.
-///
-/// A process gets at most one heap; additional requests are refused
-fn alloc(frame: &mut trap::Frame) {
-    match try_alloc(Untrusted::new(frame.a0)) {
-        Ok((base, size)) => {
+/// Trait for values that can be written into the return registers
+trait ReturnVal {
+    fn return_vals(self) -> (usize, usize);
+}
+
+/// Return values for [try_close] and [try_chdir] are just `Ok(())` - no value on success
+impl ReturnVal for () {
+    fn return_vals(self) -> (usize, usize) {
+        (0, 0)
+    }
+}
+
+/// Return values for [try_open], [try_read] and [try_write] are a `usize` on success
+impl ReturnVal for usize {
+    fn return_vals(self) -> (usize, usize) {
+        (self, 0)
+    }
+}
+
+/// Return values for [try_alloc] are a `(usize, usize)` pair on success
+impl ReturnVal for (usize, usize) {
+    fn return_vals(self) -> (usize, usize) {
+        self
+    }
+}
+
+/// Helper function that takes return values and writes them into the trap frame
+fn set_frame_for_return<T: ReturnVal>(frame: &mut trap::Frame, result: Result<T, ease_abi::Error>) {
+    match result {
+        Ok(success_val) => {
+            let (ret_a1, ret_a2) = success_val.return_vals();
             frame.a0 = 0;
-            frame.a1 = base;
-            frame.a2 = size;
+            frame.a1 = ret_a1;
+            frame.a2 = ret_a2;
         }
         Err(e) => {
             frame.a0 = e.into();
@@ -249,20 +279,6 @@ fn copy_path_from_user<'a>(
     Ok(user_path)
 }
 
-/// Close an open file by the given file descriptor
-fn close(frame: &mut trap::Frame) {
-    match try_close(Untrusted::new(frame.a0)) {
-        Ok(_) => {
-            frame.a0 = 0;
-            frame.a1 = 0;
-        }
-        Err(e) => {
-            frame.a0 = e.into();
-            frame.a1 = 0;
-        }
-    }
-}
-
 /// Try to close the file
 fn try_close(fd: Untrusted<usize>) -> Result<(), ease_abi::Error> {
     // Validate that we have a valid file descriptor
@@ -273,7 +289,10 @@ fn try_close(fd: Untrusted<usize>) -> Result<(), ease_abi::Error> {
     // We allow any valid fd to be closed, including console input, output and debug
     let fd_entry = fd::close(fds, fd)?;
     match fd_entry {
-        fd::Entry::ConsoleInput | fd::Entry::DebugConsole | fd::Entry::ConsoleOutput => {} // The standard file descriptor is already closed
+        fd::Entry::ConsoleInput
+        | fd::Entry::DebugConsole
+        | fd::Entry::ConsoleOutput
+        | fd::Entry::Directory(_) => {} // The standard file descriptors and the directory are already closed
         fd::Entry::File(arc_file_handle) => {
             // Into_inner will give us the handle if we are last, or None if there are other holders
             if let Some(file_handle) = Arc::into_inner(arc_file_handle) {
@@ -283,20 +302,6 @@ fn try_close(fd: Untrusted<usize>) -> Result<(), ease_abi::Error> {
         }
     }
     Ok(())
-}
-
-/// Change directory for a process.
-fn chdir(frame: &mut trap::Frame) {
-    match try_chdir(Untrusted::new(frame.a0), Untrusted::new(frame.a1)) {
-        Ok(()) => {
-            frame.a0 = 0;
-            frame.a1 = 0;
-        }
-        Err(e) => {
-            frame.a0 = e.into();
-            frame.a1 = 0;
-        }
-    }
 }
 
 /// Change directory for a process
@@ -316,24 +321,6 @@ fn try_chdir(
     // Update the syscall context on success
     context.set_cwd(current_cwd)?;
     Ok(())
-}
-
-/// Open a file
-fn open(frame: &mut trap::Frame) {
-    match try_open(
-        Untrusted::new(frame.a0),
-        Untrusted::new(frame.a1),
-        Untrusted::new(frame.a2),
-    ) {
-        Ok(fd) => {
-            frame.a0 = 0;
-            frame.a1 = fd;
-        }
-        Err(e) => {
-            frame.a0 = e.into();
-            frame.a1 = 0;
-        }
-    }
 }
 
 /// Call the file system open on the given path
@@ -357,26 +344,6 @@ fn try_open(
     let entry = fd::Entry::File(shared_file);
     let fd = fd::open(context.fds(), entry)?;
     Ok(fd)
-}
-
-/// Read from given file descriptor into the provided buffer
-/// See [try_read]
-fn read(frame: &mut trap::Frame) {
-    match try_read(
-        Untrusted::new(frame.a0),
-        Untrusted::new(frame.a1),
-        Untrusted::new(frame.a2),
-        Untrusted::new(frame.a3),
-    ) {
-        Ok(bytes_read) => {
-            frame.a0 = 0;
-            frame.a1 = bytes_read;
-        }
-        Err(e) => {
-            frame.a0 = e.into();
-            frame.a1 = 0;
-        }
-    }
 }
 
 /// Read from given file descriptor into the provided buffer
@@ -435,6 +402,10 @@ fn try_read(
                 }
             }
         }
+        fd::Entry::Directory(_) => {
+            // We don't `try_read` directories, see [try_dir]
+            return Err(ease_abi::Error::DirectoryInsteadOfFile);
+        }
         fd::Entry::File(arc_file_handle) => fs::file::read_at(
             &arc_file_handle,
             &mut buf[..validated_user_buf.len().min(READ_BUF_LEN)],
@@ -445,25 +416,6 @@ fn try_read(
     let bytes_copied = validated_user_buf.copy_to_user(&buf[..bytes_read]);
     // Return the number of bytes read
     Ok(bytes_copied)
-}
-
-/// Write from given user buffer to the given file descriptor
-/// See [try_write]
-fn write(frame: &mut trap::Frame) {
-    match try_write(
-        Untrusted::new(frame.a0),
-        Untrusted::new(frame.a1),
-        Untrusted::new(frame.a2),
-    ) {
-        Ok(bytes_written) => {
-            frame.a0 = 0;
-            frame.a1 = bytes_written;
-        }
-        Err(e) => {
-            frame.a0 = e.into();
-            frame.a1 = 0;
-        }
-    }
 }
 
 /// Write from the given buffer to the given file descriptor

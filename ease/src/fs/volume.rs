@@ -54,9 +54,13 @@ impl Volume {
         (SECTOR_SIZE / entry_size) as u32
     }
 
+    /// Read the given sector and return as a byte array
+    ///
+    /// Returns a [BlkError] on error
     fn read_sector(&mut self, sector: u32) -> Result<&[u8; SECTOR_SIZE], BlkError> {
-        // Translate to block
+        // Translate to block address using the logical block address offset
         let block = sector + self.lba;
+        // Read from the cache
         self.block_cache.read(block)
     }
 
@@ -325,11 +329,11 @@ impl Volume {
         }
     }
 
-    // Helper function to find parent directory
-    // Split `path` into (parent directory, final component) and resolve the
-    // parent. The final component is a name to act on (create/find/remove), not
-    // a directory to enter — so we walk only the part before the last '/'.
-    // A bare name (no '/') resolves the parent to `dir` unchanged.
+    /// Helper function to find parent directory
+    /// Split `path` into (parent directory, final component) and resolve the
+    /// parent. The final component is a name to act on (create/find/remove), not
+    /// a directory to enter — so we walk only the part before the last '/'.
+    /// A bare name (no '/') resolves the parent to `dir` unchanged.
     pub(super) fn resolve_parent<'a>(
         &mut self,
         dir: Dir,
@@ -339,12 +343,12 @@ impl Volume {
             Some(idx) => (&path[..idx], &path[idx + 1..]),
             None => ("", path),
         };
-        let parent_dir = self.walk_dir(dir, parent_path)?;
+        let parent_dir = self.walk_dir_tree(dir, parent_path)?;
         Ok((parent_dir, name))
     }
 
-    // Helper function to walk directories
-    fn walk_dir(&mut self, start_dir: Dir, path: &str) -> Result<Dir, Error> {
+    // Walk a directory tree from the start directory through all subdirectories
+    pub fn walk_dir_tree(&mut self, start_dir: Dir, path: &str) -> Result<Dir, Error> {
         // 1. Pick the start: if the path begins with /, start at Dir::Root; otherwise start at the current wd.
         let mut current_dir = if path.strip_prefix('/').is_some() {
             Dir::Root
@@ -369,13 +373,6 @@ impl Volume {
             };
         }
         Ok(current_dir)
-    }
-
-    /// Change working directory
-    pub fn change_directory(&mut self, wd: &mut Dir, pathname: &str) -> Result<(), Error> {
-        let dir = self.walk_dir(*wd, pathname)?;
-        *wd = dir;
-        Ok(())
     }
 
     /// Deletes an "empty" directory - which only has own and parent records
@@ -701,10 +698,37 @@ impl Volume {
         })?;
         Ok(())
     }
+}
 
-    // Create an interator struct for directory entries
-    pub(super) fn dir_iter<'a>(&'a mut self, dir: Dir) -> Result<DirEntryIter<'a>, Error> {
-        // Match the starting directory entry
+// DIRECTORY ITERATOR
+
+/// Cursor to hold directory iteration values
+///
+/// Mirrors the files in [DirEntryIter] but does not
+/// hold the exclusive borrow on Volume.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirCursor {
+    /// The block device location by sector and offset within that sector
+    current_location: Location,
+    /// The number of sectors left in this run, excluding the current sector
+    sectors_left_in_run: usize,
+    /// The next cluster, if present.
+    next_cluster: Option<u32>,
+    /// Flag to notify the iterator that the previous read was empty, i.e. we are done.
+    returned_empty: bool,
+}
+
+pub(super) struct DirEntryIter<'a> {
+    volume: &'a mut Volume,
+    cursor: DirCursor,
+}
+
+impl Volume {
+    /// Create a directory cursor from the given [Dir]
+    ///
+    /// The [DirCursor] is populated with the directory's first sector
+    pub(crate) fn dir_cursor(&mut self, dir: Dir) -> Result<DirCursor, Error> {
+        // Find the starting directory entry details
         let (current_sector, sectors_in_run, next_cluster) = match (dir, self.bpb.volume_type) {
             (Dir::Root, VolumeType::Fat16((root_dir_start_sector, root_dir_sector_count))) => {
                 (root_dir_start_sector, root_dir_sector_count, None)
@@ -716,71 +740,74 @@ impl Volume {
             }
         };
 
-        self.read_sector(current_sector)?;
-
-        Ok(DirEntryIter {
-            volume: self,
+        Ok(DirCursor {
             current_location: Location {
-                offset: 0,
                 sector: current_sector,
+                offset: 0,
             },
             sectors_left_in_run: sectors_in_run as usize - 1,
             next_cluster,
             returned_empty: false,
         })
     }
-}
 
-pub(super) struct DirEntryIter<'a> {
-    volume: &'a mut Volume,
-    current_location: Location,
-    sectors_left_in_run: usize,
-    next_cluster: Option<u32>,
-    returned_empty: bool,
+    /// Create an iterator struct for directory entries
+    pub(super) fn dir_iter<'a>(&'a mut self, dir: Dir) -> Result<DirEntryIter<'a>, Error> {
+        // Create the directory cursor
+        let dir_cursor = self.dir_cursor(dir)?;
+        // Construct the iterator
+        Ok(DirEntryIter {
+            volume: self,
+            cursor: dir_cursor,
+        })
+    }
 }
 
 impl<'a> DirEntryIter<'a> {
     fn next_inner(&mut self) -> Result<Option<DirEntry>, Error> {
         // Are we already done?
-        if self.returned_empty {
+        if self.cursor.returned_empty {
             return Ok(None);
         }
         // Use cached values to return next DirEntry
-        if self.current_location.offset == SECTOR_SIZE {
+        if self.cursor.current_location.offset == SECTOR_SIZE {
             // We are at the end of this sector, get the next one
-            if self.sectors_left_in_run == 0 {
+            if self.cursor.sectors_left_in_run == 0 {
                 // We are at the end of a sector run, load the next cluster if possible
-                if let Some(next) = self.next_cluster {
-                    self.current_location.sector = self.volume.bpb.cluster_to_sector(next);
-                    self.next_cluster = self.volume.fat_entry(next)?.next_in_chain()?;
-                    self.sectors_left_in_run = self.volume.bpb.sectors_per_cluster as usize;
+                if let Some(next) = self.cursor.next_cluster {
+                    self.cursor.current_location.sector = self.volume.bpb.cluster_to_sector(next);
+                    self.cursor.next_cluster = self.volume.fat_entry(next)?.next_in_chain()?;
+                    self.cursor.sectors_left_in_run =
+                        self.volume.bpb.sectors_per_cluster as usize - 1;
                 } else {
                     // We are done - no entries left in this directory
                     return Ok(None);
                 }
             } else {
-                self.sectors_left_in_run -= 1;
-                self.current_location.sector += 1;
+                self.cursor.sectors_left_in_run -= 1;
+                self.cursor.current_location.sector += 1;
             }
-            self.current_location.offset = 0;
+            self.cursor.current_location.offset = 0;
         };
         // We use the cached values to get the directory entry raw bytes and parse
-        let buf = self.volume.read_sector(self.current_location.sector)?;
-        let offset = self.current_location.offset;
-        self.current_location.offset = offset + dir::ENTRY_BYTES;
+        let buf = self
+            .volume
+            .read_sector(self.cursor.current_location.sector)?;
+        let offset = self.cursor.current_location.offset;
+        self.cursor.current_location.offset = offset + dir::ENTRY_BYTES;
         let kind = DirEntryKind::parse(
-            buf[offset..self.current_location.offset]
+            buf[offset..self.cursor.current_location.offset]
                 .try_into()
                 .unwrap(),
             self.volume.bpb.volume_type,
         );
         if kind == DirEntryKind::Empty {
             // We only return the first Empty, afterwards the iterator is done
-            self.returned_empty = true;
+            self.cursor.returned_empty = true;
         }
         Ok(Some(DirEntry {
             location: Location {
-                sector: self.current_location.sector,
+                sector: self.cursor.current_location.sector,
                 offset,
             },
             kind,

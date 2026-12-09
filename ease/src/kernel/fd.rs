@@ -5,10 +5,10 @@
 use ease_abi::MAX_OPEN_FILES;
 use ease_abi::fds::{STDERR, STDIN, STDOUT};
 
-use crate::fs::FileHandle;
+use crate::fs::{DirCursor, FileHandle};
 use crate::kernel::collection::Arena;
 use crate::kernel::sched::process;
-use crate::kernel::sync::{Arc, IrqSpinLock};
+use crate::kernel::sync::{Arc, FsLock, IrqSpinLock};
 use crate::kernel::validate::{Untrusted, Validate};
 
 /// Static arena of file descriptor tables. We use IrqSpinLock to safely provide interior mutability.
@@ -155,6 +155,7 @@ pub(super) enum Entry {
     ConsoleInput,
     ConsoleOutput,
     DebugConsole,
+    Directory(Arc<FsLock<DirCursor>>),
     File(Arc<FileHandle>),
 }
 impl Entry {
@@ -166,6 +167,7 @@ impl Entry {
             Entry::ConsoleInput => Kind::ConsoleInput,
             Entry::ConsoleOutput => Kind::ConsoleOutput,
             Entry::DebugConsole => Kind::DebugConsole,
+            Entry::Directory(_) => Kind::Directory,
             Entry::File(_) => Kind::File,
         }
     }
@@ -179,6 +181,7 @@ pub(super) enum Kind {
     ConsoleInput,
     ConsoleOutput,
     DebugConsole,
+    Directory,
     File,
 }
 

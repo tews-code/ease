@@ -3014,10 +3014,11 @@ fn keyboard_keys_wake_read_as_bytes_and_escape_sequences() {
 }
 
 // REGRESSION GUARD for the single trap-return path: a blocking syscall
-// hands back every register except its two results. The probe program
-// loads a distinctive value into s0-s11, t0-t6 and a4-a6, blocks in
-// READ on stdin (a2, a3 and a7 carry READ's length, timeout and number,
-// which must also survive), and after the kernel injects a byte compares all 25 (see
+// hands back every register except the three result registers a0-a2. The
+// probe program loads a distinctive value into s0-s11, t0-t6 and a4-a6,
+// blocks in READ on stdin (a3 and a7 carry READ's timeout and number, which
+// must also survive; a2 carries the length and must come back zero, as READ
+// has no second value), and after the kernel injects a byte compares all 25 (see
 // test_programs::user_register_probe). REG OK on the console plus a clean exit
 // is the pass signal; any mismatch prints REG MISMATCH <bitmask> and
 // spins, so the drain timeout below is the failure. Before the syscall path went

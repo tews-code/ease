@@ -27,6 +27,7 @@ enum MutexState {
     LockedWithWaiters = 2,
 }
 
+#[derive(Debug)]
 pub struct Mutex<T> {
     state: AtomicU8, // 0 - unlocked; 1 - locked no waiters; 2 - locked with waiter
     data: UnsafeCell<T>,

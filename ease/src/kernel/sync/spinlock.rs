@@ -157,6 +157,7 @@ impl<'a, T> Drop for IrqSpinLockGuard<'a, T> {
 
 /// SpinLock that leaves interrupts enabled
 /// This is an unfair lock
+#[derive(Debug)]
 pub struct SpinLock<T> {
     locked: AtomicBool,
     value: UnsafeCell<T>,

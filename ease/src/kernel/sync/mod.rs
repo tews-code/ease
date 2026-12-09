@@ -59,6 +59,17 @@ pub type AllocatorLock<T> = IrqSpinLock<T>;
 #[allow(dead_code)]
 pub type AllocatorLock<T> = SpinLock<T>;
 
+/// Lock used for the file system
+///
+/// On the kernel target it is a mutex, but on the host build
+/// it is a plain `SpinLock`.
+#[cfg(target_os = "none")]
+#[allow(dead_code)]
+pub type FsLock<T> = Mutex<T>;
+#[cfg(not(target_os = "none"))]
+#[allow(dead_code)]
+pub type FsLock<T> = SpinLock<T>;
+
 /// Thin wrapper for host tests
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -272,13 +272,14 @@ pub extern "C" fn user_return_test() {
 /// Number of registers [`user_register_probe`] checks: s0–s11, t0–t6, a2–a7.
 const PROBE_REGS: usize = 25;
 
+/// Length the register probe passes to READ in a2: one byte, so it fits the
+/// scratch slot at 52(sp). Not zero, so the probe can tell that the kernel
+/// wrote a2 (the third result register, zero for READ) from a2 left alone.
+const REG_PROBE_READ_LEN: usize = 1;
+
 /// Expected value of probe register `i` after the syscall. Distinct per
 /// register so a swap shows up, and distinct per class so a stale value
 /// from another register is recognisable in the mismatch mask.
-/// Length the register probe passes to READ in a2: one byte, so it fits the
-/// scratch slot at 52(sp) and must come back unchanged like any other a2 value.
-const REG_PROBE_READ_LEN: usize = 1;
-
 #[unsafe(link_section = ".user_text")]
 extern "C" fn probe_expected(i: usize) -> usize {
     if i < 12 {
@@ -286,7 +287,7 @@ extern "C" fn probe_expected(i: usize) -> usize {
     } else if i < 19 {
         0x7000_0000 + (i - 12) // t0..t6
     } else if i == 19 {
-        REG_PROBE_READ_LEN // a2 carried READ's length argument
+        0 // a2 is a result register: READ has no second value, so zero
     } else if i == 20 {
         u32::MAX as usize // a3 carried READ's timeout argument: no timeout
     } else if i < 24 {
@@ -297,16 +298,17 @@ extern "C" fn probe_expected(i: usize) -> usize {
 }
 
 /// Regression test for the single trap-return path: a blocking syscall must
-/// hand back every register except the two results.
+/// hand back every register except the three result registers a0–a2.
 ///
 /// Loads a distinctive value into s0–s11 (callee-saved: the user ABI relies
 /// on these surviving) and into t0–t6 and a4–a6 (caller-saved: the full
 /// frame restore preserves them too), blocks in READ on stdin until the
 /// kernel test injects a byte, then dumps all 25 registers and compares.
 /// a0–a3 and a7 carry READ's arguments (a2 = [`REG_PROBE_READ_LEN`], read
-/// into a scratch byte in the probe's stack frame; a3 = no timeout); a0 and
-/// a1 are the syscall's two results, while a2, a3 and a7 must still come
-/// back unchanged. All match:
+/// into a scratch byte in the probe's stack frame; a3 = no timeout). a0–a2
+/// are the syscall's result registers: a0 and a1 are not checked, and a2
+/// must come back zero because READ has no second value. a3 and a7 must
+/// still come back unchanged. All match:
 /// exits cleanly. Any mismatch: prints REG MISMATCH with a bitmask (bit i =
 /// register i in [`probe_expected`]'s order) and spins, so the kernel-side
 /// test times out and the console says why.
@@ -392,7 +394,6 @@ pub extern "C" fn user_register_probe() {
     // Fixed-size arrays and index loops only: `.len()` and iterators are
     // calls into core, which U-mode cannot execute
     const MSG: [u8; 15] = *b"REG MISMATCH 0x";
-    const HEX: [u8; 16] = *b"0123456789abcdef";
     let mut i = 0;
     while i < 15 {
         user_put_char(MSG[i] as usize);
@@ -401,7 +402,15 @@ pub extern "C" fn user_register_probe() {
     let mut shift = 32;
     while shift > 0 {
         shift -= 4;
-        user_put_char(HEX[(mismatch >> shift) & 0xf] as usize);
+        // Computed, not looked up: a table indexed at run time is placed in
+        // kernel rodata, which U-mode cannot read
+        let nibble = (mismatch >> shift) & 0xf;
+        let digit = if nibble < 10 {
+            b'0' as usize + nibble
+        } else {
+            b'a' as usize + nibble - 10
+        };
+        user_put_char(digit);
     }
     user_put_char(b'\n' as usize);
     // Not `spin_loop()`: that is a call into core, which U-mode cannot execute
@@ -506,7 +515,6 @@ pub extern "C" fn user_write_probe() {
         }
     } else {
         const MSG: [u8; 13] = *b"WRITE FAIL 0x";
-        const HEX: [u8; 16] = *b"0123456789abcdef";
         let mut i = 0;
         while i < 13 {
             user_put_char(MSG[i] as usize);
@@ -515,7 +523,15 @@ pub extern "C" fn user_write_probe() {
         let mut shift = 12;
         while shift > 0 {
             shift -= 4;
-            user_put_char(HEX[(fail >> shift) & 0xf] as usize);
+            // Computed, not looked up: a table indexed at run time is placed in
+            // kernel rodata, which U-mode cannot read
+            let nibble = (fail >> shift) & 0xf;
+            let digit = if nibble < 10 {
+                b'0' as usize + nibble
+            } else {
+                b'a' as usize + nibble - 10
+            };
+            user_put_char(digit);
         }
         user_put_char(b'\n' as usize);
     }
@@ -581,7 +597,6 @@ pub extern "C" fn user_read_probe() {
         }
     } else {
         const MSG: [u8; 12] = *b"READ FAIL 0x";
-        const HEX: [u8; 16] = *b"0123456789abcdef";
         let mut i = 0;
         while i < 12 {
             user_put_char(MSG[i] as usize);
@@ -590,7 +605,15 @@ pub extern "C" fn user_read_probe() {
         let mut shift = 12;
         while shift > 0 {
             shift -= 4;
-            user_put_char(HEX[(fail >> shift) & 0xf] as usize);
+            // Computed, not looked up: a table indexed at run time is placed in
+            // kernel rodata, which U-mode cannot read
+            let nibble = (fail >> shift) & 0xf;
+            let digit = if nibble < 10 {
+                b'0' as usize + nibble
+            } else {
+                b'a' as usize + nibble - 10
+            };
+            user_put_char(digit);
         }
         user_put_char(b'\n' as usize);
     }
@@ -660,6 +683,8 @@ fn user_chdir(addr: usize, len: usize) -> usize {
             "ecall",
             inout("a0") addr => error,
             inout("a1") len => _,
+            // The kernel owns a0-a2 on return: a2 comes back zero
+            lateout("a2") _,
             in("a7") syscall::CHDIR,
         );
     }
@@ -869,7 +894,8 @@ fn user_write(fd: usize, addr: usize, len: usize) -> (usize, usize) {
             "ecall",
             inout("a0") fd => error,
             inout("a1") addr => value,
-            in("a2") len,
+            // The kernel owns a0-a2 on return: a2 comes back zero
+            inout("a2") len => _,
             in("a7") syscall::WRITE,
         );
     }
@@ -932,7 +958,6 @@ pub extern "C" fn user_alloc_probe() {
         }
     } else {
         const MSG: [u8; 13] = *b"ALLOC FAIL 0x";
-        const HEX: [u8; 16] = *b"0123456789abcdef";
         let mut i = 0;
         while i < 13 {
             user_put_char(MSG[i] as usize);
@@ -941,7 +966,15 @@ pub extern "C" fn user_alloc_probe() {
         let mut shift = 12;
         while shift > 0 {
             shift -= 4;
-            user_put_char(HEX[(fail >> shift) & 0xf] as usize);
+            // Computed, not looked up: a table indexed at run time is placed in
+            // kernel rodata, which U-mode cannot read
+            let nibble = (fail >> shift) & 0xf;
+            let digit = if nibble < 10 {
+                b'0' as usize + nibble
+            } else {
+                b'a' as usize + nibble - 10
+            };
+            user_put_char(digit);
         }
         user_put_char(b'\n' as usize);
     }
@@ -1013,7 +1046,8 @@ fn user_read_timed(fd: usize, addr: usize, len: usize, timeout_ms: usize) -> (us
             "ecall",
             inout("a0") fd => error,
             inout("a1") addr => value,
-            in("a2") len,
+            // The kernel owns a0-a2 on return: a2 comes back zero
+            inout("a2") len => _,
             in("a3") timeout_ms,
             in("a7") syscall::READ,
         );
@@ -1031,7 +1065,8 @@ pub extern "C" fn user_put_char(b: usize) {
             "ecall",
             inout("a0") 1 => _error,
             inout("a1") &buf as *const u8 => _value,
-            in("a2") 1,
+            // The kernel owns a0-a2 on return: a2 comes back zero
+            inout("a2") 1 => _,
             in("a7") syscall::WRITE,
         );
     }

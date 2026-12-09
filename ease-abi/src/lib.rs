@@ -4,8 +4,7 @@
 //!
 //! We take inspiration from the RISCV SBI approach on syscall responses:
 //!  `a0` holds 0 on success or a syscall error code on failure
-//!  `a1` holds the value on success or zero on error
-//!  `a2` additionally holds a return value on success or zero on error for some calls.
+//!  `a1` and `a2` hold return values on success or zero on error
 //!
 //! Also holds
 //! - Error codes

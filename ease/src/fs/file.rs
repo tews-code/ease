@@ -204,7 +204,11 @@ impl Drop for FileHandle {
 
 /// Change working directory
 pub(crate) fn change_directory(wd: &mut Dir, dirname: &str) -> Result<(), Error> {
-    with_volume(|vol| vol.change_directory(wd, dirname))
+    with_volume(|vol| {
+        let dir = vol.walk_dir_tree(*wd, dirname)?;
+        *wd = dir;
+        Ok(())
+    })
 }
 
 /// Seek within file

@@ -82,6 +82,7 @@ use dir::FileInfo;
 use fat::FatChainClusterError;
 pub(crate) use file::FileHandle;
 use mbr::{Mbr, MbrError};
+pub(crate) use volume::DirCursor;
 
 const BOOT_SECTOR: u32 = 0;
 const BOOT_SECTOR_SIG: [u8; 2] = [0x55, 0xAA];

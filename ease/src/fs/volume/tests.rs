@@ -502,8 +502,17 @@ fn seek_to_exact_eof() {
 }
 
 // =========================================================================
-// Volume::change_directory tests
+// Change directory tests (Volume::walk_dir_tree)
 // =========================================================================
+
+/// Change the working directory as `fs::file::change_directory` does: walk
+/// from `wd` along `path` and move `wd` there only if the walk succeeds.
+/// The tests are already inside `with_volume`, so they cannot call that
+/// function itself.
+fn change_directory(vol: &mut Volume, wd: &mut Dir, path: &str) -> Result<(), Error> {
+    *wd = vol.walk_dir_tree(*wd, path)?;
+    Ok(())
+}
 
 #[test_case]
 fn cd_into_subdir_then_back_to_root() {
@@ -513,11 +522,11 @@ fn cd_into_subdir_then_back_to_root() {
         let sub = Dir::SubDir(fi.first_cluster);
 
         let mut wd = Dir::Root;
-        vol.change_directory(&mut wd, "CDBACK").unwrap();
+        change_directory(vol, &mut wd, "CDBACK").unwrap();
         assert_eq!(wd, sub);
 
         // `..` reads the on-disk entry (first_cluster 0) and climbs to root.
-        vol.change_directory(&mut wd, "..").unwrap();
+        change_directory(vol, &mut wd, "..").unwrap();
         assert_eq!(wd, Dir::Root);
     });
 }
@@ -534,11 +543,11 @@ fn cd_dotdot_climbs_to_parent_subdir_not_root() {
         let inner = Dir::SubDir(inner_fi.first_cluster);
 
         let mut wd = Dir::Root;
-        vol.change_directory(&mut wd, "CDOUTER").unwrap();
-        vol.change_directory(&mut wd, "CDINNER").unwrap();
+        change_directory(vol, &mut wd, "CDOUTER").unwrap();
+        change_directory(vol, &mut wd, "CDINNER").unwrap();
         assert_eq!(wd, inner);
         // `..` from the inner dir returns to the outer subdir, not root.
-        vol.change_directory(&mut wd, "..").unwrap();
+        change_directory(vol, &mut wd, "..").unwrap();
         assert_eq!(wd, outer);
     });
 }
@@ -547,7 +556,7 @@ fn cd_dotdot_climbs_to_parent_subdir_not_root() {
 fn cd_dot_is_a_noop() {
     with_volume(|vol| {
         let mut wd = Dir::Root;
-        vol.change_directory(&mut wd, ".").unwrap();
+        change_directory(vol, &mut wd, ".").unwrap();
         assert_eq!(wd, Dir::Root);
     });
 }
@@ -556,7 +565,7 @@ fn cd_dot_is_a_noop() {
 fn cd_dotdot_from_root_stays_root() {
     with_volume(|vol| {
         let mut wd = Dir::Root;
-        vol.change_directory(&mut wd, "..").unwrap();
+        change_directory(vol, &mut wd, "..").unwrap();
         assert_eq!(wd, Dir::Root);
     });
 }
@@ -567,7 +576,7 @@ fn cd_into_file_rejected() {
         vol.create_empty_file(ROOT, "CDFILE.TXT").unwrap();
         let mut wd = Dir::Root;
         assert!(matches!(
-            vol.change_directory(&mut wd, "CDFILE.TXT"),
+            change_directory(vol, &mut wd, "CDFILE.TXT"),
             Err(Error::NotADirectory)
         ));
         assert_eq!(wd, Dir::Root, "wd must be unchanged on error");
@@ -579,7 +588,7 @@ fn cd_nonexistent_rejected() {
     with_volume(|vol| {
         let mut wd = Dir::Root;
         assert!(matches!(
-            vol.change_directory(&mut wd, "NOSUCHDIR"),
+            change_directory(vol, &mut wd, "NOSUCHDIR"),
             Err(Error::NotFound)
         ));
         assert_eq!(wd, Dir::Root);
@@ -689,7 +698,7 @@ fn path_create_resolve_and_remove() {
         // cd through a multi-component path in one call.
         let (_, s) = vol.find_file_dir_entry(pdir, "SUB").unwrap();
         let mut wd = Dir::Root;
-        vol.change_directory(&mut wd, "PATHT/SUB").unwrap();
+        change_directory(vol, &mut wd, "PATHT/SUB").unwrap();
         assert_eq!(wd, Dir::SubDir(s.first_cluster));
 
         // rmdir through a path.
@@ -1092,5 +1101,113 @@ fn dir_iter_walks_into_second_root_cluster() {
             let (slot, info) = vol.find_file_dir_entry(ROOT, name.as_str()).unwrap();
             vol.delete_file(slot, &info).unwrap();
         }
+    });
+}
+
+/// Every sector owned by the directory whose chain starts at `first_cluster`,
+/// read from the FAT (independent of the iterator under test).
+fn dir_chain_sectors(vol: &mut Volume, first_cluster: u32) -> Vec<u32> {
+    let mut sectors = Vec::new();
+    let mut cluster = Some(first_cluster);
+    while let Some(c) = cluster {
+        let start = vol.bpb.cluster_to_sector(c);
+        sectors.extend(start..start + vol.bpb.sectors_per_cluster);
+        cluster = vol.fat_entry(c).unwrap().next_in_chain().unwrap();
+    }
+    sectors
+}
+
+/// Walk the directory with `dir_iter` and check that it yields exactly
+/// `expected_items` items, every one of them inside the directory's own
+/// cluster chain.
+fn assert_walk_stays_in_chain(vol: &mut Volume, first_cluster: u32, expected_items: usize) {
+    let owned = dir_chain_sectors(vol, first_cluster);
+    let mut items = 0;
+    for item in vol.dir_iter(Dir::SubDir(first_cluster)).unwrap() {
+        let item = item.unwrap();
+        assert!(
+            owned.contains(&item.location.sector),
+            "item {} is in sector {}, outside the directory's chain {:?}",
+            items,
+            item.location.sector,
+            owned
+        );
+        items += 1;
+    }
+    assert_eq!(
+        items, expected_items,
+        "a directory with no free slot yields one item per slot and then stops"
+    );
+}
+
+#[test_case]
+fn dir_iter_stops_at_end_of_exactly_full_cluster() {
+    use alloc::format;
+    // A directory whose last cluster has no free slot has no Empty
+    // terminator: the only thing that ends the walk is the end of the
+    // cluster chain. Pins the sectors-left-in-run count, for the first
+    // cluster (checked when one cluster is exactly full) and for a cluster
+    // reached through the chain (checked when two are). A walk that counts
+    // one sector too many reads the neighbouring cluster as directory
+    // entries, and get_avail_dir_entry can then hand out a slot there.
+    //
+    // Uses a subdirectory, which is a cluster chain on FAT16 and FAT32.
+    const DIRNAME: &str = "FULLDIR";
+    with_volume(|vol| {
+        vol.make_dir(ROOT, DIRNAME).unwrap();
+        let (_, dir_info) = vol.find_file_dir_entry(ROOT, DIRNAME).unwrap();
+        let first_cluster = dir_info.first_cluster;
+        let dir = Dir::SubDir(first_cluster);
+
+        let slots_per_cluster =
+            vol.bpb.sectors_per_cluster as usize * (SECTOR_SIZE / dir::ENTRY_BYTES);
+        // The directory starts with `.` and `..`
+        let files_for_one_cluster = slots_per_cluster - 2;
+        let files_for_two_clusters = 2 * slots_per_cluster - 2;
+
+        for i in 0..files_for_two_clusters {
+            let name = format!("F{i:03}.TXT");
+            vol.create_empty_file(dir, &name).unwrap();
+            // The new entry's slot must be in a cluster the directory owns
+            let (slot, _) = vol.find_file_dir_entry(dir, &name).unwrap();
+            let owned = dir_chain_sectors(vol, first_cluster);
+            assert!(
+                owned.contains(&slot.sector),
+                "{} was given a slot in sector {}, outside the directory's chain {:?}",
+                name,
+                slot.sector,
+                owned
+            );
+            if i + 1 == files_for_one_cluster {
+                assert_eq!(
+                    owned.len(),
+                    vol.bpb.sectors_per_cluster as usize,
+                    "the directory should still be one cluster long"
+                );
+                assert_walk_stays_in_chain(vol, first_cluster, slots_per_cluster);
+            }
+        }
+        assert_eq!(
+            dir_chain_sectors(vol, first_cluster).len(),
+            2 * vol.bpb.sectors_per_cluster as usize,
+            "the directory should be exactly two clusters long"
+        );
+        assert_walk_stays_in_chain(vol, first_cluster, 2 * slots_per_cluster);
+        // A name that is not there is NotFound, not an entry read from a neighbour
+        assert!(
+            matches!(
+                vol.find_file_dir_entry(dir, "MISSING.TXT"),
+                Err(Error::NotFound)
+            ),
+            "a lookup in a full directory should end at the end of its chain"
+        );
+
+        // Clean up so later tests see the usual directory
+        for i in 0..files_for_two_clusters {
+            let name = format!("F{i:03}.TXT");
+            let (slot, info) = vol.find_file_dir_entry(dir, &name).unwrap();
+            vol.delete_file(slot, &info).unwrap();
+        }
+        vol.delete_directory(ROOT, DIRNAME).unwrap();
     });
 }
