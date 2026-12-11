@@ -176,7 +176,7 @@ Planned features and roadmap work live in docs/todo.txt, not here.
     would shorten every handler; the chdir / try_chdir pair already
     points that way.
 
-[ ] FAT32: the four reserved bits of a FAT entry are cleared on every
+[x] FAT32: the four reserved bits of a FAT entry are cleared on every
     write. Found 2026-12-02 by the duplication review (by reading, not
     by a failing test).
     fs/volume.rs:161 (set_fat_entry) passes the first byte of the

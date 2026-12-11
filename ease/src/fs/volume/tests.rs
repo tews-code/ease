@@ -815,6 +815,57 @@ fn set_fat_entry_roundtrip() {
     });
 }
 
+#[test_case]
+#[cfg(feature = "fat32")]
+fn set_fat_entry_preserves_fat32_reserved_bits() {
+    // The top four bits of a FAT32 entry are reserved: a write must carry
+    // them over from the entry already on disk and change only the low 28.
+    // The pattern has a bit set in every byte of the entry, so a write that
+    // looks at only part of the old entry cannot pass.
+    const RESERVED: u32 = 0xA000_0000;
+    const MASK_28: u32 = 0x0FFF_FFFF;
+
+    with_volume(|vol| {
+        let cluster = vol.allocate_cluster().unwrap();
+        let fat_sector = vol.bpb.fat_start_sector() + cluster / vol.fat_entry_count();
+        let offset = (cluster % vol.fat_entry_count()) as usize * vol.fat_entry_size();
+
+        // Plant the reserved bits behind set_fat_entry's back: the entry
+        // stays end-of-chain in its low 28 bits.
+        vol.modify_sector(fat_sector, |buf| {
+            let raw = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+            buf[offset..offset + 4].copy_from_slice(&(RESERVED | (raw & MASK_28)).to_le_bytes());
+        })
+        .unwrap();
+
+        vol.set_fat_entry(cluster, FatEntry::Next(0x0123_4567))
+            .unwrap();
+        let buf = vol.read_sector(fat_sector).unwrap();
+        let after = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
+
+        // Clean up before asserting, so a failure leaves the cluster free:
+        // clear the planted bits by hand (a correct set_fat_entry keeps
+        // them), then let set_fat_entry free the cluster in every FAT copy.
+        vol.modify_sector(fat_sector, |buf| {
+            buf[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+        })
+        .unwrap();
+        vol.set_fat_entry(cluster, FatEntry::Free).unwrap();
+        assert_eq!(vol.fat_entry(cluster).unwrap(), FatEntry::Free);
+
+        assert_eq!(
+            after & MASK_28,
+            0x0123_4567,
+            "low 28 bits should hold the new value, entry is {after:#010x}"
+        );
+        assert_eq!(
+            after & !MASK_28,
+            RESERVED,
+            "reserved top four bits were not preserved, entry is {after:#010x}"
+        );
+    });
+}
+
 // =========================================================================
 // Streaming write_at / read_at tests
 //

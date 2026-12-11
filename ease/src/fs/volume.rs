@@ -162,7 +162,8 @@ impl Volume {
                 buf[offset..offset + entry_size].copy_from_slice(&fat_entry.as_bytes_16())
             }
             VolumeType::Fat32(_) => {
-                let current = buf[offset] as u32;
+                // Need to retain whatever is in the top 4 bits as per FAT spec, so first read them
+                let current = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap());
                 buf[offset..offset + entry_size].copy_from_slice(&fat_entry.as_bytes_32(current));
             }
         })?;
