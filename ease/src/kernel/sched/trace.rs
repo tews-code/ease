@@ -518,12 +518,14 @@ pub(crate) fn dump_trace() {
                 // Which hart, if any, has this slot as its current thread?
                 let mut on_hart = "  ";
                 for h in 0..HARTS_MAX {
-                    if unsafe { (**tp).per_cpu[h].current_thread_handle.unwrap().idx() } == i {
+                    if let Some(hart_idx) = unsafe { (**tp).per_cpu[h].current_thread_handle }
+                        && hart_idx.idx() == i
+                    {
                         on_hart = match h {
                             0 => "H0",
                             1 => "H1",
                             _ => "H?",
-                        };
+                        }
                     }
                 }
                 let mut cell = ColBuf::new();
